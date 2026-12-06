@@ -20,6 +20,8 @@ export interface SessionMeta {
   kind?: 'chat' | 'auto' | 'utility';
   /** true = 常驻主会话（voice + Command Center 共用的 agent 意识体） */
   main?: boolean;
+  /** true = 用户手动改过的名字,优先级最高且不被 prompt 自动标题覆盖 */
+  titleCustom?: boolean;
 }
 
 export interface AppSettings {
@@ -31,13 +33,17 @@ export interface AppSettings {
   permissionMode: 'default' | 'auto' | 'yolo';
   /** resident main agent session id (voice + command center 共用的主会话) */
   mainSessionId?: string;
+  /** Today assign 复用的解读 session(独立 today-inbox 项目,不再每条新建) */
+  inboxSessionId?: string;
   /** TTS 声音（英文 / 中文） */
   ttsVoiceEn?: string;
   ttsVoiceZh?: string;
   /** TTS 语速 slow/normal/fast */
   ttsRate?: string;
-  /** TTS provider */
-  ttsProvider?: 'piper' | 'say';
+  /** TTS provider(qwen = 本地 Qwen3-TTS MLX,中英文同一音色) */
+  ttsProvider?: 'piper' | 'say' | 'qwen';
+  /** Qwen3-TTS 音色(中英文共用) */
+  ttsQwenVoice?: string;
   /** 深度思考模式（thinking on/off） */
   thinking?: boolean;
   /** Piper 音色（英文 / 中文，模型 id） */
@@ -48,6 +54,8 @@ export interface AppSettings {
   /** TTS 分场景开关：zen 模式 / 悬浮窗对话（默认开，受总开关约束） */
   ttsEnabledZen?: boolean;
   ttsEnabledChat?: boolean;
+  /** 手机播报开关(默认开,受总开关约束) */
+  ttsEnabledRemote?: boolean;
   /** 禁用的 MCP 工具名 */
   disabledTools?: string[];
   /** 反应回路触发器开关 */
@@ -232,6 +240,13 @@ export interface SaTaskItem {
   lastVerdict: string | null;
   /** scanner 树里的 session 标题,没有则 sid 前 12 位 */
   title: string;
+}
+
+/** @ Mention 引用(design/design-at-mention.md):chip → 发送时注入上下文 + fs/digest 授权 */
+export interface MentionToken {
+  sid: string;
+  title: string;
+  cwd: string;
 }
 
 // ---- group 协作 (v7.0 P3, design/design-v7.md §4) ----
@@ -429,6 +444,9 @@ export const IPC = {
   ttsSetVoice: 'tts:set-voice',
   ttsSetProvider: 'tts:set-provider',
   ttsSetPiperVoice: 'tts:set-piper-voice',
+  ttsSetQwenVoice: 'tts:set-qwen-voice',
+  ttsPrepare: 'tts:prepare',
+  evTtsPrepare: 'tts:prepare-progress',
   ttsPreview: 'tts:preview',
   wbToolsList: 'wb:tools-list',
   wbToolToggle: 'wb:tool-toggle',
@@ -438,6 +456,10 @@ export const IPC = {
   toggleHome: 'home:toggle',
   ttsSpeak: 'tts:speak',
   ttsStop: 'tts:stop',
+  speechBegin: 'speech:begin',
+  speechAppend: 'speech:append',
+  speechEnd: 'speech:end',
+  speechCancel: 'speech:cancel',
   evSysStats: 'sys:stats',
   // focus pill (dynamic-island style status bar)
   focusStatus: 'focus:status',
@@ -455,6 +477,7 @@ export const IPC = {
   // channel 模式 (v7.0 P1, design/design-v7.md §7)
   chScan: 'ch:scan',
   chOpenSession: 'ch:open-session',
+  chRenameSession: 'ch:rename-session',
   chSetPin: 'ch:set-pin',
   chSetProject: 'ch:set-project',
   chMarkViewed: 'ch:mark-viewed',
@@ -525,6 +548,9 @@ export const IPC = {
   saListTasks: 'sa:list-tasks',
   saReadFile: 'sa:read-file',
   saWriteFile: 'sa:write-file',
+  // @ Mention (design/design-at-mention.md)
+  mentionGrant: 'mention:grant',
+  mentionGrants: 'mention:grants',
   evSaEvent: 'sa:event',
   // 终端三视图 (v7.0 P3b, design/design-v7.md §12)
   termOpen: 'term:open',

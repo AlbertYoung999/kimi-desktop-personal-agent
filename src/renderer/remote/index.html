@@ -86,11 +86,36 @@
   <div id="session-drawer">
     <div class="drawer-sheet">
       <div class="drawer-handle"></div>
-      <div class="drawer-title">选择会话</div>
+      <div class="drawer-title-row">
+        <div class="drawer-title">选择会话</div>
+        <button id="drawer-new" aria-label="新建会话" title="新建会话">＋</button>
+      </div>
+      <div class="drawer-search">
+        <span class="drawer-search-icon">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        </span>
+        <input id="drawer-search" type="search" placeholder="搜索会话…" autocomplete="off" />
+      </div>
+      <div class="drawer-tabs">
+        <button data-dtab="pin">Pin</button>
+        <button data-dtab="project">Project</button>
+        <button data-dtab="recent">Recent</button>
+        <button data-dtab="archived">Archive</button>
+      </div>
       <div id="drawer-tree"></div>
-      <div class="drawer-footer">
-        <span></span>
-        <button id="drawer-close" class="text-btn">关闭</button>
+      <div id="dr-undo" hidden><span>已归档 ·</span><button id="dr-undo-btn">撤销</button></div>
+      <div id="dr-rename" hidden>
+        <div class="tf-sheet">
+          <div class="tf-sheet-handle"></div>
+          <div class="tf-sheet-body dr-rename-body">
+            <div class="dr-rename-title">修改会话名称</div>
+            <input id="dr-rename-input" class="tf-d-title" autocomplete="off" />
+            <div class="dr-rename-actions">
+              <button id="dr-rename-cancel">取消</button>
+              <button id="dr-rename-save" class="primary">保存</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -112,15 +137,17 @@
     <div class="drawer-sheet">
       <div class="drawer-handle"></div>
       <div class="drawer-title">菜单</div>
-      <div class="menu-sec">背景</div>
-      <div class="menu-bg-row">
-        <button id="menu-bg-prev" class="menu-item">‹ 上一个背景</button>
-        <button id="menu-bg-next" class="menu-item">下一个背景 ›</button>
+      <div class="menu-list">
+        <div class="menu-sec">背景</div>
+        <div class="menu-bg-row">
+          <button id="menu-bg-prev" class="menu-item">‹ 上一个背景</button>
+          <button id="menu-bg-next" class="menu-item">下一个背景 ›</button>
+        </div>
+        <div class="menu-sec">设置</div>
+        <button id="menu-tts" class="menu-item">🔊 语音播报：开</button>
+        <button id="menu-history" class="menu-item">🕘 历史记录</button>
+        <button id="menu-guide" class="menu-item" hidden>HTTPS 指引</button>
       </div>
-      <div class="menu-sec">设置</div>
-      <button id="menu-tts" class="menu-item">🔊 语音播报：开</button>
-      <button id="menu-history" class="menu-item">🕘 历史记录</button>
-      <button id="menu-guide" class="menu-item" hidden>HTTPS 指引</button>
       <div class="drawer-footer">
         <span></span>
         <button id="menu-close" class="text-btn">关闭</button>
@@ -136,16 +163,145 @@
   <!-- Super Agent 屏(左右悬浮玻璃按钮;分段 inset;对话 = 工厂复用远程后端) -->
   <div id="sa-view">
     <div class="sa-seg">
-      <button data-seg="board" class="on">看板<span class="sa-seg-badge" id="sa-seg-badge" hidden></span></button>
       <button data-seg="chat">对话</button>
+      <button data-seg="tasks">任务</button>
+      <button data-seg="board">看板<span class="sa-seg-badge" id="sa-seg-badge" hidden></span></button>
     </div>
     <div id="sa-chat" class="sa-pane" hidden><div id="sa-panel" class="sa-scope"></div></div>
-    <div id="sa-board" class="sa-pane sa-scroll"></div>
+    <div id="sa-tasks" class="sa-pane sa-scroll" hidden>
+      <div class="tf-sticky">
+        <div class="tf-topbar">
+          <div class="tf-views">
+            <button data-view="today">今天</button>
+            <button data-view="tomorrow">明天</button>
+            <button data-view="week">本周</button>
+            <button data-view="all">全部</button>
+          </div>
+          <button id="tf-filter-btn"><span id="tf-filter-name">全部</span> ▾</button>
+        </div>
+      </div>
+      <div id="tf-list"></div>
+    </div>
+    <div id="sa-board" class="sa-pane sa-scroll" hidden></div>
+    <button id="tf-fab" hidden aria-label="添加待办" title="添加待办">＋</button>
+    <div id="tf-add-sheet" hidden>
+      <div class="tf-sheet">
+        <div class="tf-sheet-handle"></div>
+        <div class="tf-sheet-body tf-add-body">
+          <div class="tf-add-inputrow">
+            <input id="tf-a-input" placeholder="写点什么…" autocomplete="off" />
+            <button id="tf-a-voice" aria-label="语音输入" title="语音输入">🎙</button>
+          </div>
+          <div id="tf-a-chips" hidden></div>
+          <div class="tf-add-ctas">
+            <button id="tf-a-create" class="cta create">✓ 创建</button>
+            <button id="tf-a-ai" class="cta ai"><span class="cta-star">✦</span> AI</button>
+            <button id="tf-a-cancel" class="cta cancel">× 取消</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="tf-filter-sheet" hidden>
+      <div class="tf-fs">
+        <div class="tf-fs-title">按项目筛选</div>
+        <div id="tf-fs-list" class="menu-list"></div>
+      </div>
+    </div>
+    <div id="tf-detail" hidden>
+      <div class="tf-sheet">
+        <div class="tf-sheet-handle"></div>
+        <div class="tf-sheet-top">
+          <div class="tf-sheet-title">待办详情</div>
+          <button id="tf-detail-close" aria-label="关闭" title="关闭">×</button>
+        </div>
+        <div class="tf-sheet-body">
+          <input id="tf-d-title" class="tf-d-title" autocomplete="off" />
+          <div class="tf-d-sec">日期</div>
+          <div id="tf-d-due" class="tf-d-chips"></div>
+          <input id="tf-d-date" type="date" hidden />
+          <div class="tf-d-sec">优先级</div>
+          <div id="tf-d-prio" class="tf-d-chips"></div>
+          <div class="tf-d-sec">项目</div>
+          <div id="tf-d-proj" class="tf-d-chips"></div>
+          <div class="tf-d-sec">备注</div>
+          <textarea id="tf-d-notes" placeholder="备注…" rows="4"></textarea>
+          <div id="tf-d-status" hidden></div>
+          <div class="tf-d-actions">
+            <button id="tf-d-assign">交给 SA</button>
+            <button id="tf-d-delete" class="danger">删除</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="tf-undo" hidden><span id="tf-undo-text"></span><button id="tf-undo-btn">撤销</button></div>
+  </div>
+
+  <!-- Today(看世界:X 式信号流,radar 多源聚合) -->
+  <div id="today-view">
+    <div id="today-top">
+      <div id="today-tabs"></div>
+      <button id="today-settings-btn" aria-label="设置" title="设置">⚙</button>
+    </div>
+    <div id="uc-filters" hidden>
+      <div class="uc-search">
+        <span class="uc-search-icon">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        </span>
+        <input id="uc-q" type="search" placeholder="搜索案例…" autocomplete="off" />
+      </div>
+      <button class="uc-filter" id="uc-f-source"><span class="uc-filter-v">来源</span> ▾</button>
+      <button class="uc-filter" id="uc-f-scene"><span class="uc-filter-v">场景</span> ▾</button>
+      <button class="uc-filter" id="uc-f-product"><span class="uc-filter-v">产品</span> ▾</button>
+      <button class="uc-filter" id="uc-f-sort"><span class="uc-filter-v">混排</span> ▾</button>
+    </div>
+    <div id="uc-sheet" hidden>
+      <div class="tf-fs">
+        <div class="tf-fs-title" id="uc-sheet-title"></div>
+        <div id="uc-sheet-list" class="menu-list"></div>
+      </div>
+    </div>
+    <div id="today-feed"></div>
+    <div id="today-undo" hidden><span id="today-undo-text"></span><button id="today-undo-btn">撤销</button></div>
   </div>
 
   <!-- Kiki(语义分组第四空间) -->
   <div id="kiki-view">
     <div id="kiki-scroll"></div>
+  </div>
+
+  <!-- Today 设置抽屉(数据刷新 + 栏目排序) -->
+  <div id="today-settings" hidden>
+    <div class="today-sheet ts-sheet">
+      <div class="today-sheet-handle"></div>
+      <div class="today-sheet-top">
+        <div class="today-sheet-title">设置</div>
+        <button id="today-settings-close" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="ts-body">
+        <div class="ts-sec">数据</div>
+        <button id="ts-refresh"><span class="ts-refresh-icon">⟳</span> 刷新数据</button>
+        <div class="ts-sec">栏目排序</div>
+        <div id="ts-order-list"></div>
+        <button id="ts-order-reset">恢复默认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Today 详情抽屉(底部滑上 92dvh;点遮罩/× 关闭,feed 原位不动) -->
+  <div id="today-drawer" hidden>
+    <div class="today-sheet">
+      <div class="today-sheet-handle"></div>
+      <div class="today-sheet-top">
+        <div id="today-sheet-title"></div>
+        <button id="today-sheet-refresh" class="td-icon-btn" aria-label="刷新"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg></button>
+      <button id="today-sheet-ext" aria-label="在浏览器打开" title="在浏览器打开">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 4h6v6M20 4L10 14M9 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-4"/></svg>
+        </button>
+        <button id="today-sheet-close" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div id="today-sheet-loading">加载中…</div>
+      <iframe id="today-sheet-frame" sandbox="allow-scripts allow-same-origin" title="详情"></iframe>
+    </div>
   </div>
 
   <!-- 底部合体悬浮胶囊:上层主输入(仅 moon 空间)/ 下层 TabBar 四空间 -->
@@ -158,6 +314,7 @@
     <div id="tabbar">
       <button class="tab-item" data-space="chat"><span class="tab-icon">💬</span><span class="tab-label">Chat</span></button>
       <button class="tab-item" data-space="moon"><span class="tab-icon" id="tab-moon-icon"><span id="tab-moon-lit"></span></span><span class="tab-label">Moon</span></button>
+      <button class="tab-item" data-space="today"><span class="tab-icon">☀</span><span class="tab-label">Today</span></button>
       <button class="tab-item" data-space="sa"><span class="tab-icon tab-icon-sa">★</span><span class="tab-label">SA</span><span id="tab-sa-dot"></span><span id="tab-sa-count"></span></button>
       <button class="tab-item" data-space="kiki"><span class="tab-icon"><img id="tab-kiki-icon" src="./avatar.png" alt="Kiki" /></span><span class="tab-label">Kiki</span></button>
     </div>

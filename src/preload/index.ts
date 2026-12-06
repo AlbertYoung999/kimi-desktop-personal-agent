@@ -15,6 +15,7 @@ import type {
   GroupRecord,
   LoadSessionResult,
   OpenSessionResult,
+  MentionToken,
   PermissionRequest,
   PresetMode,
   PromptImage,
@@ -43,8 +44,8 @@ contextBridge.exposeInMainWorld('kimi', {
   listSessions: (): Promise<SessionMeta[]> => ipcRenderer.invoke(IPC.listSessions),
   newSession: (cwd?: string): Promise<SessionMeta> => ipcRenderer.invoke(IPC.newSession, cwd),
   loadSession: (sessionId: string): Promise<LoadSessionResult> => ipcRenderer.invoke(IPC.loadSession, sessionId),
-  prompt: (sessionId: string, text: string, modeId: string | null, images: PromptImage[] | null): Promise<void> =>
-    ipcRenderer.invoke(IPC.prompt, sessionId, text, modeId, images),
+  prompt: (sessionId: string, text: string, modeId: string | null, images: PromptImage[] | null, mentions?: MentionToken[] | null): Promise<void> =>
+    ipcRenderer.invoke(IPC.prompt, sessionId, text, modeId, images, mentions ?? null),
   cancel: (sessionId: string): Promise<void> => ipcRenderer.invoke(IPC.cancel, sessionId),
   respondPermission: (requestId: string, approved: boolean, remember: boolean, sessionId: string, optionId?: string): void => {
     ipcRenderer.send(IPC.permissionResponse, { requestId, approved, remember, sessionId, optionId });
@@ -91,17 +92,24 @@ contextBridge.exposeInMainWorld('kimi', {
   homeAskImage: (text: string, image: unknown): Promise<string> => ipcRenderer.invoke(IPC.homeAskImage, text, image),
   mainHistory: (): Promise<{ role: string; text: string; at: number }[]> => ipcRenderer.invoke(IPC.homeMainHistory),
   mainNew: (): Promise<string> => ipcRenderer.invoke(IPC.homeMainNew),
-  ttsVoices: (): Promise<{ en: string[]; zh: string[]; selectedEn: string; selectedZh: string }> =>
-    ipcRenderer.invoke(IPC.ttsVoices),
+  ttsVoices: (): Promise<unknown> => ipcRenderer.invoke(IPC.ttsVoices),
   ttsSetVoice: (en: string, zh: string, rate: string): void => void ipcRenderer.send(IPC.ttsSetVoice, { en, zh, rate }),
-  ttsSetProvider: (provider: 'piper' | 'say'): void => void ipcRenderer.send(IPC.ttsSetProvider, { provider }),
+  ttsSetProvider: (provider: 'piper' | 'say' | 'qwen'): void => void ipcRenderer.send(IPC.ttsSetProvider, { provider }),
   ttsSetPiperVoice: (en: string, zh: string): void => void ipcRenderer.send(IPC.ttsSetPiperVoice, { en, zh }),
+  ttsSetQwenVoice: (voice: string): void => void ipcRenderer.send(IPC.ttsSetQwenVoice, { voice }),
+  ttsPrepare: (): Promise<void> => ipcRenderer.invoke(IPC.ttsPrepare),
+  onTtsPrepare: on<unknown>(IPC.evTtsPrepare),
   ttsPreview: (voice: string, cjk: boolean): Promise<void> => ipcRenderer.invoke(IPC.ttsPreview, { voice, cjk }),
   desktopSources: (): Promise<{ id: string; name: string; thumbnail: string }[]> => ipcRenderer.invoke(IPC.desktopSources),
   onReactionCard: on<unknown>(IPC.evReactionCard),
   toggleHome: (): void => void ipcRenderer.send(IPC.toggleHome),
   ttsSpeak: (text: string, lang?: 'zh' | 'en'): Promise<void> => ipcRenderer.invoke(IPC.ttsSpeak, text, lang),
   ttsStop: (): void => void ipcRenderer.send(IPC.ttsStop),
+  speechBegin: (): Promise<string> => ipcRenderer.invoke(IPC.speechBegin),
+  speechAppend: (turn: string, seq: number, sentence: string): void =>
+    void ipcRenderer.send(IPC.speechAppend, { turn, seq, sentence }),
+  speechEnd: (turn: string): void => void ipcRenderer.send(IPC.speechEnd, { turn }),
+  speechCancel: (): void => void ipcRenderer.send(IPC.speechCancel),
   onSysStats: on<unknown>(IPC.evSysStats),
   onWbAction: on<unknown>(IPC.evWbAction),
   wbRegisterWidgets: (defs: unknown): void => void ipcRenderer.send(IPC.wbRegisterWidgets, defs),
@@ -171,6 +179,8 @@ contextBridge.exposeInMainWorld('kimi', {
     markViewed: (sessionId: string): Promise<void> => ipcRenderer.invoke(IPC.chMarkViewed, sessionId),
     archiveSession: (sessionId: string, archived: boolean): Promise<void> =>
       ipcRenderer.invoke(IPC.chArchiveSession, sessionId, archived),
+    renameSession: (sessionId: string, title: string): Promise<void> =>
+      ipcRenderer.invoke(IPC.chRenameSession, sessionId, title),
     openPath: (path: string): Promise<string> => ipcRenderer.invoke(IPC.chOpenPath, path),
     setSessionMode: (sessionId: string, mode: 'default' | 'auto' | 'yolo' | 'plan' | null): Promise<void> =>
       ipcRenderer.invoke(IPC.chSetSessionMode, sessionId, mode),
@@ -300,6 +310,13 @@ contextBridge.exposeInMainWorld('kimi', {
     writeFile: (name: string, content: string): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.saWriteFile, name, content),
   },
   onSaEvent: on<{ kind: 'inbox'; taskId: string } | { kind: 'patrol'; at: number } | { kind: 'decision'; taskId: string } | { kind: 'tasks' }>(IPC.evSaEvent),
+
+  // @ Mention (design/design-at-mention.md):授权 chip 管理
+  mention: {
+    grant: (currentSid: string, token: MentionToken, action: 'grant' | 'revoke'): Promise<void> =>
+      ipcRenderer.invoke(IPC.mentionGrant, currentSid, token, action),
+    grants: (currentSid: string): Promise<string[]> => ipcRenderer.invoke(IPC.mentionGrants, currentSid),
+  },
 
   onCursor: on<CursorPoint>(IPC.evCursor),
   onBallState: on<BallState>(IPC.evBallState),

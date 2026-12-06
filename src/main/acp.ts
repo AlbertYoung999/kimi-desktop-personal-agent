@@ -7,7 +7,7 @@ import * as acp from '@agentclientprotocol/sdk';
 import { app } from 'electron';
 import type { WebContents } from 'electron';
 import { IPC } from '../shared/types.js';
-import type { AppSettings, HistoryItem, OpenSessionResult, SessionMeta } from '../shared/types.js';
+import type { AppSettings, HistoryItem, MentionToken, OpenSessionResult, SessionMeta } from '../shared/types.js';
 import { getSessionIndex, getSettings, removeSessionFromIndex, saveSettings, upsertSession } from './store.js';
 import { allChannelMeta, deleteChannelMeta, setChannelAgent, setChannelLastMessage, setChannelMode, setChannelModel, setChannelThinking } from './db.js';
 import { getAgent, readAgentMd } from './agent-library.js';
@@ -84,6 +84,13 @@ export class ACPManager {
     this.startPromise ??= this.start();
     await this.startPromise;
     if (!this.conn) throw new Error('kimi acp 启动失败');
+    // 连接建立后批量回填 sessionCwds(重启丢失):kimi session/list 返回全量 cwd,
+    // 否则老 session 的 fs 沙箱回落 workspaceDir,连自己项目目录都读不了
+    void this.listSessions()
+      .then((list) => {
+        for (const s of list) if (s.cwd) this.registerSessionCwd(s.sessionId, s.cwd);
+      })
+      .catch(() => {});
     return this.conn;
   }
 
@@ -93,10 +100,18 @@ export class ACPManager {
     this.sweepTrashedSessions(); // must run before kimi spawns
     this.ensureWorkspaceScaffold(settings.workspaceDir);
 
+    // 打包版从 Finder 启动时 PATH 极简(/usr/bin:/bin),spawn 不到 kimi CLI;
+    // 显式补上 kimi 安装目录与常见 bin(dev 终端环境不受影响)
+    const extraPaths = [
+      path.join(os.homedir(), '.kimi-code', 'bin'),
+      path.join(os.homedir(), '.local', 'bin'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+    ];
     this.child = spawn('kimi', ['acp'], {
       cwd: settings.workspaceDir,
       stdio: ['pipe', 'pipe', 'inherit'],
-      env: { ...process.env },
+      env: { ...process.env, PATH: [...extraPaths, process.env.PATH ?? ''].join(path.delimiter) },
     });
     this.child.on('exit', (code) => {
       console.error(`[acp] kimi acp exited with code ${code}`);
@@ -376,14 +391,78 @@ export class ACPManager {
     this.sessionCwds.set(sessionId, path.resolve(cwd));
   }
 
-  /** fs reverse-RPC sandbox: paths must stay under the session's own cwd. */
+  /** fs reverse-RPC sandbox: 路径必须在放行根内(session 自身 cwd ∪ @ mention 授权根) */
   private resolveAllowedPath(p: string, sessionId?: string): string {
-    const workspace = (sessionId && this.sessionCwds.get(sessionId)) ?? path.resolve(getSettings().workspaceDir);
-    const resolved = path.resolve(workspace, p);
-    if (resolved !== workspace && !resolved.startsWith(workspace + path.sep)) {
-      throw new Error(`path outside workspace rejected: ${p}`);
+    // sessionCwds 是内存 Map,重启即丢——未命中时从 session index 的持久化 cwd 恢复并重新注册,
+    // 否则重启后未被打开过的 session(SA worker/后台唤醒)连自己项目目录都读不了
+    if (sessionId && !this.sessionCwds.has(sessionId)) {
+      const persisted = getSessionIndex().find((x) => x.sessionId === sessionId)?.cwd;
+      if (persisted) this.registerSessionCwd(sessionId, persisted);
     }
-    return resolved;
+    const roots: string[] = [(sessionId && this.sessionCwds.get(sessionId)) ?? path.resolve(getSettings().workspaceDir)];
+    if (sessionId) {
+      for (const r of this.sessionGrants.get(sessionId)?.roots ?? []) roots.push(r);
+    }
+    for (const root of roots) {
+      const resolved = path.resolve(root, p);
+      if (resolved === root || resolved.startsWith(root + path.sep)) return resolved;
+    }
+    throw new Error(`path outside workspace rejected: ${p}`);
+  }
+
+  // ---------- @ mention 授权(design/design-at-mention.md §3) ----------
+
+  /** owner sessionId → {roots: 放行的项目根, digestSids: 可查 digest 的 sid} */
+  private sessionGrants = new Map<string, { roots: Set<string>; digestSids: Set<string> }>();
+  /** sk token → sid(普通 session 的 MCP 调用方识别;sa_key 走 SA 门控,互不干扰) */
+  private skToSid = new Map<string, string>();
+
+  grantMention(currentSid: string, token: MentionToken): void {
+    const g = this.sessionGrants.get(currentSid) ?? { roots: new Set<string>(), digestSids: new Set<string>() };
+    g.roots.add(path.resolve(token.cwd));
+    g.digestSids.add(token.sid);
+    this.sessionGrants.set(currentSid, g);
+  }
+
+  revokeMention(currentSid: string, token: MentionToken): void {
+    const g = this.sessionGrants.get(currentSid);
+    if (!g) return;
+    g.roots.delete(path.resolve(token.cwd));
+    g.digestSids.delete(token.sid);
+    if (g.roots.size === 0 && g.digestSids.size === 0) this.sessionGrants.delete(currentSid);
+  }
+
+  /** chip 标识用:已授权的 sid 列表(digestSids) */
+  getMentionGrants(currentSid: string): string[] {
+    return [...(this.sessionGrants.get(currentSid)?.digestSids ?? [])];
+  }
+
+  /** 授权版 session_digest 门控:caller 是否被允许查 target 的 digest */
+  isDigestAllowed(callerSid: string, targetSid: string): boolean {
+    return this.sessionGrants.get(callerSid)?.digestSids.has(targetSid) ?? false;
+  }
+
+  /** sk token 登记(创建时 mint,挂载 URL 带 sk 参数) */
+  registerSk(sk: string, sid: string): void {
+    this.skToSid.set(sk, sid);
+  }
+
+  removeSk(sk: string): void {
+    this.skToSid.delete(sk);
+  }
+
+  resolveSk(sk: string): string | null {
+    return this.skToSid.get(sk) ?? null;
+  }
+
+  mintSk(): string {
+    return `sk-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  /** MCP URL 追加查询参数(sa_key 与 sk 共存用 &) */
+  private mcpUrlWithParams(base: string, params: Record<string, string>): string {
+    const qs = new URLSearchParams(params).toString();
+    return base.includes('?') ? `${base}&${qs}` : `${base}?${qs}`;
   }
 
   respondPermission(requestId: string, approved: boolean, remember: boolean, sessionId: string, optionId?: string): void {
@@ -459,11 +538,14 @@ export class ACPManager {
     const sessionCwd = cwd ?? settings.workspaceDir;
     // user-facing chat sessions get the workbench MCP too — any surface is a
     // system agent with the same capability plane (design-v4 §11)
+    // chat session 挂载 workbench MCP 时带 sk token(授权版 session_digest 的调用方识别;sa_key 共存用 &)
+    const sk = kind === 'chat' && this.workbenchMcpUrl ? this.mintSk() : null;
     const mcpServers =
-      kind === 'chat' && this.workbenchMcpUrl
-        ? [{ type: 'http' as const, name: 'workbench', url: this.workbenchMcpUrl, headers: [] }]
+      kind === 'chat' && this.workbenchMcpUrl && sk
+        ? [{ type: 'http' as const, name: 'workbench', url: this.mcpUrlWithParams(this.workbenchMcpUrl!, { sk: sk }), headers: [] }]
         : [];
     const res = await conn.newSession({ cwd: sessionCwd, mcpServers });
+    if (sk) this.registerSk(sk, res.sessionId);
     this.registerSessionCwd(res.sessionId, sessionCwd);
     if (mcpServers.length > 0) this.attachedWithMcp.add(res.sessionId); // 建时即带 MCP,无需 hook 补挂
     this.cacheModelOptions(res.configOptions);
@@ -719,6 +801,11 @@ export class ACPManager {
     return this.busySessions.has(sessionId);
   }
 
+  /** mention resolver 用:内存滚动最近消息(重启即丢,深档由 wire.jsonl 补齐) */
+  getRecentMessages(sessionId: string): { role: 'user' | 'agent'; text: string; at: number }[] {
+    return [...(this.recentMessages.get(sessionId) ?? [])];
+  }
+
   private pushRecent(sessionId: string, entry: { role: 'user' | 'agent'; text: string; at: number }): void {
     const list = this.recentMessages.get(sessionId) ?? [];
     list.push(entry);
@@ -852,6 +939,8 @@ export class ACPManager {
     this.turnBuffers.delete(sessionId);
     this.recentMessages.delete(sessionId);
     this.recentTurnOpen.delete(sessionId);
+    this.sessionGrants.delete(sessionId); // @ mention 授权随 session 生命周期回收
+    for (const [sk, sid] of this.skToSid) if (sid === sessionId) this.skToSid.delete(sk);
     this.sessionCwds.delete(sessionId);
   }
 
@@ -1005,10 +1094,13 @@ export class ACPManager {
       upsertSession({
         sessionId,
         cwd: getSettings().workspaceDir,
-        // system-reminder 包裹的都是注入 prompt(SA 引导/任务卡/唤醒/巡逻),不该当标题——保留现标题
-        title: text.startsWith('<system-reminder>')
-          ? (getSessionIndex().find((s) => s.sessionId === sessionId)?.title ?? '')
-          : text.slice(0, 30),
+        // 标题保护:system-reminder 注入轮、以及常驻 utility scope(radar 等,标题为 📡 xx)都不覆盖现标题
+        title: (() => {
+          const prev = getSessionIndex().find((s) => s.sessionId === sessionId);
+          if (text.startsWith('<system-reminder>')) return prev?.title ?? '';
+          if (prev?.kind === 'utility' && prev.title) return prev.title;
+          return text.slice(0, 30);
+        })(),
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
@@ -1048,7 +1140,10 @@ export class ACPManager {
 
   private async newMainSession(): Promise<string> {
     const conn = await this.ensureStarted();
-    const res = await conn.newSession({ cwd: getSettings().workspaceDir, mcpServers: this.workbenchMcpServers() });
+    const sk = this.workbenchMcpUrl ? this.mintSk() : null;
+    const mcpServers = sk ? [{ type: 'http' as const, name: 'workbench', url: this.mcpUrlWithParams(this.workbenchMcpUrl!, { sk: sk }), headers: [] }] : [];
+    const res = await conn.newSession({ cwd: getSettings().workspaceDir, mcpServers });
+    if (sk) this.registerSk(sk, res.sessionId);
     this.cacheModelOptions(res.configOptions);
     this.registerSessionCwd(res.sessionId, getSettings().workspaceDir);
     if (this.workbenchMcpUrl) this.attachedWithMcp.add(res.sessionId); // 建时即带 MCP
@@ -1173,13 +1268,16 @@ export class ACPManager {
    * bound context growth. Rotated/quit sessions go to the startup trash sweep.
    */
   private utilitySessions = new Map<string, { id: string; uses: number }>();
-  private static readonly UTILITY_ROTATE_AFTER = 6;
+  // radar 常驻化(方案 A:每个 radar 一个常驻 session)后,单 session 结构化调用密度低,
+  // 20 次足够控制上下文增长(原 6 次是共享 session 时代的值)
+  private static readonly UTILITY_ROTATE_AFTER = 20;
   private askQueue: Promise<unknown> = Promise.resolve();
 
-  /** Shared utility sessions, keyed by cwd ('' = workspace default). Reused
-   *  across askOnce calls, rotated every N uses to bound context growth. */
-  private async utilitySession(cwd?: string): Promise<string> {
-    const key = cwd ?? '';
+  /** Shared utility sessions, keyed by scopeKey ?? cwd ('' = workspace default). Reused
+   *  across askOnce calls, rotated every N uses to bound context growth.
+   *  scopeKey(如 radar:<id>)优先于 cwd 作 Map key;scopeLabel 用于可识别标题(如 📡 雷达名)。 */
+  private async utilitySession(cwd?: string, scopeKey?: string, scopeLabel?: string): Promise<string> {
+    const key = scopeKey ?? cwd ?? '';
     const entry = this.utilitySessions.get(key);
     if (!entry || entry.uses >= ACPManager.UTILITY_ROTATE_AFTER) {
       if (entry) this.trashSession(entry.id);
@@ -1189,8 +1287,16 @@ export class ACPManager {
       this.cacheModelOptions(res.configOptions);
       this.registerSessionCwd(res.sessionId, effectiveCwd);
       await this.applySessionConfig(res.sessionId);
-      // 标记阅后即焚:scanner 据此在项目树里加 ephemeral(channel 树收进「临时」区)
-      upsertSession({ sessionId: res.sessionId, cwd: effectiveCwd, title: '', createdAt: Date.now(), updatedAt: Date.now(), kind: 'utility' });
+      // 标记阅后即焚:scanner 据此在项目树里加 ephemeral(channel 树收进「临时」区);
+      // 有 scopeLabel 的常驻 scope 给可识别标题(用户能点开看雷达在干嘛),仅创建时生效
+      upsertSession({
+        sessionId: res.sessionId,
+        cwd: effectiveCwd,
+        title: scopeLabel ? `📡 ${scopeLabel}` : '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        kind: 'utility',
+      });
       this.utilitySessions.set(key, { id: res.sessionId, uses: 0 });
     }
     const current = this.utilitySessions.get(key)!;
@@ -1202,14 +1308,14 @@ export class ACPManager {
    *  onto a shared utility session and the session recycles itself.
    *  `cwd` binds the session to another directory (e.g. the app repo for
    *  self-modification — kimi's fs tools are sandboxed to the session cwd). */
-  async askOnce(text: string, timeoutMs = 180_000, cwd?: string): Promise<string> {
-    const run = this.askQueue.then(() => this.askOnceInner(text, timeoutMs, cwd));
+  async askOnce(text: string, timeoutMs = 180_000, cwd?: string, scopeKey?: string, scopeLabel?: string): Promise<string> {
+    const run = this.askQueue.then(() => this.askOnceInner(text, timeoutMs, cwd, scopeKey, scopeLabel));
     this.askQueue = run.catch(() => {});
     return run;
   }
 
-  private async askOnceInner(text: string, timeoutMs: number, cwd?: string): Promise<string> {
-    const sid = await this.utilitySession(cwd);
+  private async askOnceInner(text: string, timeoutMs: number, cwd?: string, scopeKey?: string, scopeLabel?: string): Promise<string> {
+    const sid = await this.utilitySession(cwd, scopeKey, scopeLabel);
     const buf: string[] = [];
     this.collectors.set(sid, buf);
     this.autoApproveSessions.add(sid);
@@ -1241,6 +1347,8 @@ export class ACPManager {
       removeSessionFromIndex(sessionId);
       this.recentMessages.delete(sessionId); // 滚动缓冲随垃圾清理回收
       this.recentTurnOpen.delete(sessionId);
+      this.sessionGrants.delete(sessionId); // @ mention 授权随垃圾清理回收
+      for (const [sk, sid] of this.skToSid) if (sid === sessionId) this.skToSid.delete(sk);
       // runtime sweep with a grace delay (kimi flushes session storage async);
       // the startup sweep is the backstop for anything still pending
       setTimeout(() => this.deleteSessionDir(sessionId), 5 * 60_000).unref();
@@ -1278,6 +1386,14 @@ export class ACPManager {
     } catch (err) {
       console.warn('[acp] sweep trashed sessions failed:', err);
     }
+  }
+
+  /** 存量清理:标题以「你是情报结构化助手」开头的历史轮换尸体,走 trashSession 同款路径(主进程启动时执行一次) */
+  trashStaleUtilitySessions(): number {
+    const stale = getSessionIndex().filter((s) => s.title.startsWith('你是情报结构化助手'));
+    for (const s of stale) this.trashSession(s.sessionId);
+    if (stale.length > 0) console.log(`[acp] 清理历史雷达结构化 session ${stale.length} 个(标题前缀「你是情报结构化助手」)`);
+    return stale.length;
   }
 
   async dispose(): Promise<void> {

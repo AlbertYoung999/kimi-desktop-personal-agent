@@ -1,9 +1,10 @@
 /// <reference path="../api.d.ts" />
 import type { OpenSessionResult, PresetMode, PromptImage, SessionMeta } from '../../shared/types';
-import type { ChatBackend, ChatHost } from './chat-backend';
+import type { ChatBackend, ChatHost, MentionGroup, MentionToken } from './chat-backend';
 import { createElectronBackend, createElectronHost } from './backend-electron';
 
 import { escapeHtml, mdToHtml } from './md';
+import { SentenceStream } from '../../shared/speech-text';
 
 // ---------- public interface ----------
 
@@ -89,6 +90,8 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
         <div class="kp-quote-text"></div>
         <button class="kp-quote-remove">×</button>
       </div>
+      <div class="kp-mention-row hidden"></div>
+      <div class="kp-mention-picker hidden"></div>
       <div class="kp-input-area">
         <div class="kp-input-shell">
           <button class="kp-btn-capture icon-btn" title="截图">
@@ -143,7 +146,7 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
   let pendingImages: PromptImage[] = []; // 待发送附件(上限 MAX_IMAGES)
   const MAX_IMAGES = 10;
   // 输入草稿按 session 绑定:切 session 时存旧的、恢复新的,防止带草稿误发到别的 session
-  const drafts = new Map<string, { text: string; images: PromptImage[]; quote: string | null }>();
+  const drafts = new Map<string, { text: string; images: PromptImage[]; quote: string | null; mentions: MentionToken[] }>();
   let streaming = false;
   let currentAgentEl: HTMLElement | null = null;
   let currentAgentText = '';
@@ -279,6 +282,10 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     if (popupMenuEl && !popupMenuEl.contains(t) && !(t instanceof HTMLElement && popupAnchor?.contains(t))) {
       closePopupMenu();
     }
+    // mention picker:点击弹层/输入框以外区域关闭
+    if (pickerOpen && !(t instanceof HTMLElement && (t.closest('.kp-mention-picker') || t === inputEl))) {
+      closeMentionPicker();
+    }
   };
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -375,6 +382,7 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
       currentAgentText += e.text;
       currentAgentEl.innerHTML = mdToHtml(currentAgentText);
       currentAgentEl.classList.add('cursor-blink');
+      feedTtsStream(e.text);
     }
     scrollToBottom();
   });
@@ -417,6 +425,36 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     renderToolLine();
   });
 
+  // ---------- TTS 流式(统一切句器;有 host.ttsStream 时优先,否则回退整段 speakReply) ----------
+  const ttsStreamer = new SentenceStream();
+  let ttsStreamGate = false;
+  let ttsStreamMainSkip = false;
+
+  async function refreshTtsGate(): Promise<void> {
+    ttsStreamGate = false;
+    ttsStreamMainSkip = false;
+    if (!host.getSettings) return;
+    try {
+      const st = await host.getSettings();
+      ttsStreamGate = st.ttsEnabled !== false && st.ttsEnabledChat !== false;
+      ttsStreamMainSkip = !!(st.mainSessionId && currentSession && st.mainSessionId === currentSession.sessionId);
+    } catch {
+      // 失败则不播报
+    }
+  }
+
+  function feedTtsStream(chunk: string): void {
+    if (!host.ttsStream || !ttsStreamGate || ttsStreamMainSkip) return;
+    for (const s of ttsStreamer.push(chunk)) host.ttsStream.sentence(s);
+  }
+
+  function finishTtsStream(): void {
+    if (!host.ttsStream || !ttsStreamGate || ttsStreamMainSkip) return;
+    for (const s of ttsStreamer.flush()) host.ttsStream.sentence(s);
+    host.ttsStream.end();
+  }
+
+
   // ---------- TTS 播报（悬浮窗普通会话；主会话由 workbench voice.ts 统一播报） ----------
   async function speakReply(sessionId: string, text: string): Promise<void> {
     if (!text || !host.getSettings || !host.ttsSpeak) return; // 宿主无 TTS 能力则跳过
@@ -448,10 +486,14 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     currentThoughtBody = null;
     host.setBallState?.('idle');
     updateSendBtn();
-    // TTS 播报本轮回复全文（门控：总开关 + 悬浮窗开关；主会话跳过）
+    // TTS:流式已逐句播报,flush 尾句收尾;无 ttsStream 的主机回退整段播报
     const replyText = currentAgentText.trim();
     currentAgentText = '';
-    void speakReply(e.sessionId, replyText);
+    if (host.ttsStream) {
+      void refreshTtsGate().then(() => finishTtsStream());
+    } else {
+      void speakReply(e.sessionId, replyText);
+    }
     // update session title from first user message
     const firstUser = messagesEl.querySelector('.msg.user div');
     if (currentSession && !currentSession.title && firstUser?.textContent) {
@@ -531,6 +573,7 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     text: string;
     images: PromptImage[];
     quote: string | null;
+    mentions: MentionToken[];
   }
   // 按 sessionId 分队列:切 session 不串台,队列条只显示当前 session 的队列
   const queues = new Map<string, QueuedMessage[]>();
@@ -702,6 +745,10 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
           renderAttach();
         }
         if (q.quote) setQuote(q.quote);
+        if (q.mentions.length > 0) {
+          mentions = [...q.mentions]; // 恢复 mention chips(grant 已在主进程,无需重登)
+          renderMentionChips();
+        }
         renderQueueBar();
         inputEl.focus();
       };
@@ -741,7 +788,10 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
 
   async function doSend(msg: QueuedMessage) {
     const session = await ensureSession();
-    host.ttsStop?.(); // 发送新消息打断上一轮播报
+    host.ttsStop?.(); // 发送新消息打断上一轮播报(barge-in)
+    host.ttsStream?.begin();
+    void refreshTtsGate();
+    ttsStreamer.flush(); // 丢弃上轮残余
     addMessage('user', msg.text, msg.images, msg.quote);
     lastSentText = msg.text; // 主进程回投的 kind:'user' chunk 据此去重
     scrollToBottom(true); // user's own message always snaps to bottom
@@ -756,8 +806,18 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     host.setBallState?.('thinking');
     showLoading();
     const promptText = msg.quote ? `> ${msg.quote.split('\n').join('\n> ')}\n\n${msg.text}` : msg.text;
+    // 幂等补登记:@ 时面板可能尚无 session(首发),选定时的 grant 会落空,发送时对实际 session 补齐
+    for (const m of msg.mentions) {
+      void backend.mentionGrant(session.sessionId, m, 'grant').catch(() => undefined);
+    }
     try {
-      await backend.prompt(session.sessionId, promptText, activeModeId, msg.images.length > 0 ? msg.images : null);
+      await backend.prompt(
+        session.sessionId,
+        promptText,
+        activeModeId,
+        msg.images.length > 0 ? msg.images : null,
+        msg.mentions.length > 0 ? msg.mentions : null,
+      );
     } catch (err) {
       removeLoading();
       lastSentText = null; // 发送失败没有回投，清掉去重标记
@@ -770,13 +830,16 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
 
   function send() {
     const text = inputEl.value.trim();
-    if (!text && pendingImages.length === 0) return;
-    const msg: QueuedMessage = { text, images: [...pendingImages], quote: pendingQuote };
+    if (!text && pendingImages.length === 0 && mentions.length === 0) return;
+    const msg: QueuedMessage = { text, images: [...pendingImages], quote: pendingQuote, mentions: [...mentions] };
     inputEl.value = '';
     autoGrow();
     updateSendBtn(); // 清空后空态恢复语音键
     clearAttach();
     clearQuote();
+    mentions = []; // 发送成功后清空 chip 行(grant 已在主进程注册,与消息生命周期一致)
+    renderMentionChips();
+    closeMentionPicker();
     if (streaming) {
       currentQueue().push(msg);
       renderQueueBar();
@@ -803,6 +866,36 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
   };
   stopBtn.onclick = () => stopStreaming();
   inputEl.addEventListener('keydown', (e) => {
+    // mention picker 打开时:↑↓ 移动、Enter/Tab 选定、Esc 关闭(均不触发发送)
+    if (pickerOpen) {
+      if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) {
+        e.preventDefault();
+        movePicker(1);
+        return;
+      }
+      if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) {
+        e.preventDefault();
+        movePicker(-1);
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        activatePickerEntry(pickerEntries[pickerActiveIdx]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        // 第二级(无搜索词)Esc 先返回项目列表,否则关闭 picker
+        if (pickerLevel === 'sessions' && !pickerQuery.trim()) backToProjects();
+        else closeMentionPicker();
+        return;
+      }
+      if (e.key === 'ArrowLeft' && pickerLevel === 'sessions' && !pickerQuery.trim()) {
+        e.preventDefault();
+        backToProjects();
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       if (!streaming) send();
@@ -822,7 +915,279 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     }
     autoGrow();
     updateSendBtn(); // 空↔有字 切换语音键/发送键
+    updateMentionTrigger(); // @ 触发 mention picker
   });
+
+  // ---------- @ mention(design/design-at-mention.md):picker + chip 行 + 授权 ----------
+  // chip 行悬浮在输入区上方(与 quote/attach 卡同范式),textarea 文本保持干净;
+  // 注入文本与 fs 授权由主进程处理,渲染层只传 MentionToken。
+  type MentionItem = MentionGroup['sessions'][number];
+  let mentions: MentionToken[] = [];
+  let mentionGroups: MentionGroup[] | null = null;
+  let mentionFetchedAt = 0;
+  const MENTION_CACHE_MS = 30_000; // 缓存 30s,过期打开时后台刷新
+  let pickerOpen = false;
+  let pickerQuery = '';
+  // 两级钻取层级:无搜索词时 projects(项目列表)→ sessions(项目内);有词时全局拍平
+  type PickerEntry =
+    | { kind: 'back' }
+    | { kind: 'project'; group: MentionGroup }
+    | { kind: 'session'; item: MentionItem; project: string };
+  let pickerLevel: 'projects' | 'sessions' = 'projects';
+  let pickerProject: MentionGroup | null = null;
+  let pickerEntries: PickerEntry[] = [];
+  let pickerActiveIdx = 0;
+
+  function ensureMentionData(): void {
+    const now = Date.now();
+    if (mentionGroups && now - mentionFetchedAt <= MENTION_CACHE_MS) return;
+    mentionFetchedAt = now;
+    void backend
+      .mentionScan()
+      .then((groups) => {
+        mentionGroups = groups;
+        if (pickerOpen) renderMentionPicker();
+      })
+      .catch(() => {
+        mentionFetchedAt = 0; // 失败下次重试,保留旧缓存
+      });
+  }
+
+  function shortCwd(cwd: string): string {
+    const parts = cwd.split('/').filter(Boolean);
+    return parts.length <= 2 ? cwd : '…/' + parts.slice(-2).join('/');
+  }
+
+  function relTime(ts: number): string {
+    const m = Math.floor((Date.now() - ts) / 60000);
+    if (m < 1) return '刚刚';
+    if (m < 60) return `${m} 分钟前`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h} 小时前`;
+    return `${Math.floor(h / 24)} 天前`;
+  }
+
+  function buildSessionRow(item: MentionItem, metaText: string): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'kp-mention-item';
+    const title = document.createElement('span');
+    title.className = 'kp-mention-title';
+    title.textContent = item.title || '未命名会话';
+    const meta = document.createElement('span');
+    meta.className = 'kp-mention-meta';
+    meta.textContent = metaText;
+    row.append(title, meta);
+    // mousedown + preventDefault:抢在 textarea blur 前完成选定,保住光标
+    row.onmousedown = (e) => {
+      e.preventDefault();
+      pickMention(item);
+    };
+    return row;
+  }
+
+  function renderMentionPicker(): void {
+    const el = $('.kp-mention-picker');
+    el.innerHTML = '';
+    pickerEntries = [];
+    if (!mentionGroups) {
+      el.innerHTML = '<div class="kp-mention-empty">加载中…</div>';
+      return;
+    }
+    const q = pickerQuery.trim().toLowerCase();
+    if (q) {
+      // 有搜索词:跨项目拍平过滤(title/cwd/项目名),行内小字带项目名
+      const rows: { item: MentionItem; project: string }[] = [];
+      for (const g of mentionGroups) {
+        for (const item of g.sessions) {
+          if (
+            item.title.toLowerCase().includes(q) ||
+            item.cwd.toLowerCase().includes(q) ||
+            g.project.toLowerCase().includes(q)
+          ) {
+            rows.push({ item, project: g.project });
+          }
+        }
+      }
+      rows.sort((a, b) => b.item.updatedAt - a.item.updatedAt);
+      if (rows.length === 0) {
+        el.innerHTML = '<div class="kp-mention-empty">没有匹配的 session</div>';
+        return;
+      }
+      for (const r of rows) {
+        pickerEntries.push({ kind: 'session', item: r.item, project: r.project });
+        el.appendChild(buildSessionRow(r.item, `${r.project} · ${shortCwd(r.item.cwd)} · ${relTime(r.item.updatedAt)}`));
+      }
+    } else if (pickerLevel === 'sessions' && pickerProject) {
+      // 第二级:项目内 session(updatedAt 倒序),顶部「‹ 返回」
+      pickerEntries.push({ kind: 'back' });
+      const back = document.createElement('div');
+      back.className = 'kp-mention-item kp-mention-back';
+      back.textContent = '‹ 返回';
+      back.onmousedown = (e) => {
+        e.preventDefault();
+        backToProjects();
+      };
+      el.appendChild(back);
+      const header = document.createElement('div');
+      header.className = 'kp-mention-group';
+      header.textContent = `${pickerProject.project} · ${pickerProject.sessions.length}`;
+      el.appendChild(header);
+      const sessions = [...pickerProject.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+      for (const item of sessions) {
+        pickerEntries.push({ kind: 'session', item, project: pickerProject.project });
+        el.appendChild(buildSessionRow(item, `${shortCwd(item.cwd)} · ${relTime(item.updatedAt)}`));
+      }
+    } else {
+      // 第一级:项目列表(按项目内最近活跃排序)
+      const groups = [...mentionGroups]
+        .map((g) => ({ ...g, latest: Math.max(0, ...g.sessions.map((x) => x.updatedAt)) }))
+        .sort((a, b) => b.latest - a.latest);
+      if (groups.length === 0) {
+        el.innerHTML = '<div class="kp-mention-empty">没有可 @ 的 session</div>';
+        return;
+      }
+      for (const g of groups) {
+        pickerEntries.push({ kind: 'project', group: g });
+        const row = document.createElement('div');
+        row.className = 'kp-mention-item';
+        const title = document.createElement('span');
+        title.className = 'kp-mention-title';
+        title.textContent = `${g.project} · ${g.sessions.length}`;
+        const chevron = document.createElement('span');
+        chevron.className = 'kp-mention-meta';
+        chevron.textContent = '›';
+        row.append(title, chevron);
+        row.onmousedown = (e) => {
+          e.preventDefault();
+          drillIntoProject(g);
+        };
+        el.appendChild(row);
+      }
+    }
+    pickerActiveIdx = Math.max(0, Math.min(pickerActiveIdx, pickerEntries.length - 1));
+    highlightPicker();
+  }
+
+  function highlightPicker(): void {
+    const rows = $('.kp-mention-picker').querySelectorAll<HTMLElement>('.kp-mention-item');
+    rows.forEach((r, i) => r.classList.toggle('active', i === pickerActiveIdx));
+    rows[pickerActiveIdx]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function movePicker(delta: number): void {
+    if (pickerEntries.length === 0) return;
+    pickerActiveIdx = (pickerActiveIdx + delta + pickerEntries.length) % pickerEntries.length;
+    highlightPicker();
+  }
+
+  function drillIntoProject(group: MentionGroup): void {
+    pickerLevel = 'sessions';
+    pickerProject = group;
+    pickerQuery = ''; // 进入第二级清空搜索词(无词才钻取)
+    pickerActiveIdx = 0;
+    renderMentionPicker();
+    inputEl.focus();
+  }
+
+  function backToProjects(): void {
+    pickerLevel = 'projects';
+    pickerProject = null;
+    pickerActiveIdx = 0;
+    renderMentionPicker();
+    inputEl.focus();
+  }
+
+  /** Enter 激活当前项:back=返回,project=钻取,session=选定 */
+  function activatePickerEntry(entry: PickerEntry | undefined): void {
+    if (!entry) return;
+    if (entry.kind === 'back') backToProjects();
+    else if (entry.kind === 'project') drillIntoProject(entry.group);
+    else pickMention(entry.item);
+  }
+
+  function openMentionPicker(query: string): void {
+    if (!pickerOpen) {
+      pickerOpen = true;
+      pickerActiveIdx = 0;
+      pickerLevel = 'projects'; // 重新打开回到第一级
+      pickerProject = null;
+    }
+    pickerQuery = query;
+    ensureMentionData();
+    renderMentionPicker();
+    $('.kp-mention-picker').classList.remove('hidden');
+  }
+
+  function closeMentionPicker(): void {
+    pickerOpen = false;
+    pickerLevel = 'projects'; // 关闭后重置层级
+    pickerProject = null;
+    $('.kp-mention-picker').classList.add('hidden');
+  }
+
+  /** input 事件驱动:光标前文本匹配 /(^|\s)@([^\s@]*)$/ 时打开/过滤 picker */
+  function updateMentionTrigger(): void {
+    const pos = inputEl.selectionStart ?? inputEl.value.length;
+    const upto = inputEl.value.slice(0, pos);
+    const m = upto.match(/(^|\s)@([^\s@]*)$/);
+    if (m) openMentionPicker(m[2]);
+    else closeMentionPicker();
+  }
+
+  function pickMention(item: MentionItem): void {
+    // 去掉输入框里的触发文本(@query,保留前导空白),textarea 保持干净
+    const pos = inputEl.selectionStart ?? inputEl.value.length;
+    const upto = inputEl.value.slice(0, pos);
+    const trigger = upto.match(/(^|\s)@([^\s@]*)$/);
+    if (trigger) {
+      const cut = trigger[2].length + 1; // '@' + query
+      inputEl.value = upto.slice(0, upto.length - cut) + inputEl.value.slice(pos);
+      inputEl.selectionStart = inputEl.selectionEnd = upto.length - cut;
+      autoGrow();
+    }
+    closeMentionPicker();
+    const token: MentionToken = { sid: item.sid, title: item.title || '未命名会话', cwd: item.cwd };
+    if (!mentions.some((x) => x.sid === token.sid)) {
+      mentions.push(token);
+      renderMentionChips();
+      const sid = boundSid();
+      if (sid) void backend.mentionGrant(sid, token, 'grant').catch(() => undefined);
+    }
+    updateSendBtn();
+    inputEl.focus();
+  }
+
+  function removeMention(sid: string): void {
+    const idx = mentions.findIndex((m) => m.sid === sid);
+    if (idx < 0) return;
+    const [m] = mentions.splice(idx, 1);
+    renderMentionChips();
+    const cur = boundSid();
+    if (cur) void backend.mentionGrant(cur, m, 'revoke').catch(() => undefined);
+  }
+
+  function renderMentionChips(): void {
+    const row = $('.kp-mention-row');
+    row.innerHTML = '';
+    row.classList.toggle('hidden', mentions.length === 0);
+    for (const m of mentions) {
+      const chip = document.createElement('span');
+      chip.className = 'kp-mention-chip';
+      chip.title = `${m.title}\n已授权访问 ${m.cwd}`;
+      const label = document.createElement('span');
+      label.className = 'kp-mention-chip-label';
+      label.textContent = m.title;
+      const badge = document.createElement('span');
+      badge.className = 'kp-mention-chip-grant';
+      badge.textContent = '已授权目录';
+      const rm = document.createElement('button');
+      rm.textContent = '×';
+      rm.title = '移除并撤销授权';
+      rm.onclick = () => removeMention(m.sid);
+      chip.append(label, badge, rm);
+      row.appendChild(chip);
+    }
+  }
 
   // ---------- capture / attach (多图,上限 MAX_IMAGES) ----------
   function renderAttach() {
@@ -1312,7 +1677,7 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
   function saveDraft() {
     const sid = currentSession?.sessionId;
     if (!sid) return;
-    drafts.set(sid, { text: inputEl.value, images: [...pendingImages], quote: pendingQuote });
+    drafts.set(sid, { text: inputEl.value, images: [...pendingImages], quote: pendingQuote, mentions: [...mentions] });
   }
 
   function restoreDraft(sid: string) {
@@ -1323,6 +1688,8 @@ export function createChatPanel(container: HTMLElement, opts: ChatPanelOpts): Ch
     renderAttach();
     if (d?.quote) setQuote(d.quote);
     else clearQuote();
+    mentions = d?.mentions ? [...d.mentions] : []; // chip 行随草稿恢复
+    renderMentionChips();
     updateSendBtn(); // 草稿恢复后刷新语音/发送键
   }
 

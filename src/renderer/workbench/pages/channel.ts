@@ -578,6 +578,16 @@ export function initChannelPage(): void {
           proj.textContent = projectLabel(p);
           row.appendChild(proj);
         }
+        // 与项目树同一套悬浮 ⋯ 菜单(置顶 item 此前没有右侧菜单,交互不一致)
+        const moreBtn = document.createElement('button');
+        moreBtn.className = `${P}-sess-more`;
+        moreBtn.textContent = '···';
+        moreBtn.title = '操作';
+        moreBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          openCtxMenu(ev.clientX, ev.clientY, sessionMenuItems(s, false));
+        };
+        row.appendChild(moreBtn);
         row.onclick = () => {
           manualExpand.add(projectKey(p));
           selectSession(s.id);
@@ -694,6 +704,7 @@ export function initChannelPage(): void {
         onClick: () => void window.kimi.ch.setPin(s.id, !s.pinned).then(refresh),
       });
     }
+    items.push({ label: '✎ 修改名称', onClick: () => openRenameModal(s) });
     items.push({ label: '⚙ 会话配置', onClick: () => void openConfigDrawer(s.id) });
     // SA 托管:已托管 → 取消;未托管 → 弹 goal 输入后 watchSession
     items.push({
@@ -743,6 +754,58 @@ export function initChannelPage(): void {
       });
     }
     return items;
+  }
+
+  /** 「修改名称」弹层:输入框预填当前标题,保存调 renameSession(titleCustom 优先级最高不被自动标题覆盖) */
+  function openRenameModal(s: ChannelSession): void {
+    const overlay = document.createElement('div');
+    overlay.className = `${P}-goal-overlay`;
+    const card = document.createElement('div');
+    card.className = `${P}-goal-card`;
+    const title = document.createElement('div');
+    title.className = `${P}-goal-title`;
+    title.textContent = '修改会话名称';
+    const input = document.createElement('input');
+    input.className = `${P}-goal-input`;
+    input.value = sessionLabel(s);
+    input.placeholder = '会话名称';
+    const actions = document.createElement('div');
+    actions.className = `${P}-goal-actions`;
+    const cancel = document.createElement('button');
+    cancel.textContent = '取消';
+    const ok = document.createElement('button');
+    ok.className = `${P}-goal-ok`;
+    ok.textContent = '保存';
+    const syncOk = (): void => {
+      ok.disabled = input.value.trim().length === 0; // 空标题不允许
+    };
+    input.addEventListener('input', syncOk);
+    syncOk();
+    const close = (): void => overlay.remove();
+    cancel.onclick = close;
+    overlay.onclick = (ev) => {
+      if (ev.target === overlay) close();
+    };
+    const save = (): void => {
+      const t = input.value.trim();
+      if (!t) return;
+      close();
+      // 本地先乐观更新该行标题(ch:changed 会重扫,refresh 兜底)
+      const nameEl = statusEl.querySelector(`[data-sid="${s.id}"] .${P}-sess-name, [data-sid="${s.id}"] .${P}-st-name`);
+      if (nameEl) nameEl.textContent = t;
+      void window.kimi.ch.renameSession(s.id, t).then(refresh);
+    };
+    ok.onclick = save;
+    input.onkeydown = (ev) => {
+      if (ev.key === 'Enter') save();
+      if (ev.key === 'Escape') close();
+    };
+    actions.append(cancel, ok);
+    card.append(title, input, actions);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    input.focus();
+    input.select();
   }
 
   /** 「托管给 SA」的 goal 输入小弹层(可留空) */

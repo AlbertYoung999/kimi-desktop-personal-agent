@@ -1,19 +1,34 @@
+import { app, net } from 'electron';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ChannelTree, ChunkEvent, OpenSessionResult, PermissionRequest, RemoteInfo, ToolCallEvent, TurnDoneEvent } from '../shared/types.js';
+import type {
+  ChannelTree,
+  ChunkEvent,
+  OpenSessionResult,
+  PermissionRequest,
+  RemoteInfo,
+  ToolCallEvent,
+  TurnDoneEvent,
+  MentionToken,
+} from '../shared/types.js';
 import { IPC } from '../shared/types.js';
-import { getRemoteDeviceByHash, insertRemoteDevice, listRemoteDevices, revokeRemoteDevice, touchRemoteDevice, type RemoteDeviceRow } from './db.js';
+import { deleteUcFav, getRemoteDeviceByHash, insertRemoteDevice, listRemoteDevices, listUcFavs, revokeRemoteDevice, setChannelArchived, setUcFav, touchRemoteDevice, type RemoteDeviceRow } from './db.js';
 import { ensureRemoteCerts, type RemoteCerts } from './remote-certs.js';
 import { recordSignal } from './signals.js';
-import { findMode, getSettings, listModes, saveSettings } from './store.js';
+import { deleteMode, findMode, getSessionIndex, getSettings, listModes, saveMode, saveSettings, upsertSession } from './store.js';
 import { readSaFile, writeSaFile } from './super-agent.js';
 import { listAgents, readAgentMd, writeAgentMd, createAgent, updateAgent, deleteAgent } from './agent-library.js';
-import { readMemory, writeMemory } from './workbench.js';
+import { deleteTask, listProjects, listTasks, readMemory, saveTask, wbRoot, writeMemory } from './workbench.js';
+import { deleteRadar, listRadars, refreshEnabledRadars, runRadarNow, saveRadar, updateRadarItem } from './radar.js';
 import { DEFAULT_VOICE_ZH, piperSynth } from './tts/piper.js';
+import { splitSpeechSentences, toSpeechText } from './tts.js';
+import { baseModelReady, DEFAULT_QWEN_VOICE, listCloneVoices, QWEN_VOICES, qwenSynth } from './tts/qwen.js';
+import { SentenceStream } from '../shared/speech-text.js';
 
 /**
  * RemoteBridge(prd/PRD-mobile-remote.md §2):手机网页在局域网内访问/操作桌面 session。
@@ -40,6 +55,12 @@ export interface RemoteAcp {
   getSessionThinking(sessionId: string): { thinking: string; source: 'session' | 'global' };
   setSessionThinking(sessionId: string, thinking: 'low' | 'high' | 'max' | null): Promise<void>;
   newChannelSession(opts: { cwd: string; agentId?: string }): Promise<{ sessionId: string }>;
+  /** @ mention 授权(grant store 在 acp.ts;design/design-at-mention.md) */
+  grantMention(currentSid: string, token: MentionToken): void;
+  revokeMention(currentSid: string, token: MentionToken): void;
+  getMentionGrants(currentSid: string): string[];
+  /** quick add 自然语言解析(与雷达结构化同款 utility session,序列化不新建) */
+  askOnce(text: string, timeoutMs?: number): Promise<string>;
 }
 
 export interface RemoteBridgeDeps {
@@ -48,6 +69,8 @@ export interface RemoteBridgeDeps {
   scan: () => ChannelTree;
   /** 手机客户端静态目录(dist/renderer/remote,并行 agent 产物) */
   staticDir: string;
+  /** @ mention resolver(index.ts 注入,与 IPC.prompt 共用同一实现) */
+  resolveMentions(currentSid: string, mentions: MentionToken[]): Promise<string>;
   /** Super Agent 端点(镜像 super-agent.ts 现有函数,index.ts 注入) */
   sa: {
     getSession(): Promise<string>;
@@ -99,6 +122,67 @@ export class RemoteBridge {
   private pair: { code: string; expiresAt: number } | null = null;
   private pairAttempts = new Map<string, number[]>(); // ip → 尝试时间戳(配对限流)
   private sseClients = new Set<SseClient>();
+
+  // ---------- 手机流式播报(SSE tts-frame:复用既有会话通道,base64 wav 帧按序下发) ----------
+  private ttsTurns = new Map<string, { streamer: SentenceStream; chain: Promise<unknown>; epoch: number }>();
+
+  /** 逐句合成 → SSE 广播 {type:'tts-frame'};链式串行保证帧序;epoch 识别作废帧 */
+  private ttsStreamPushSentence(sid: string, st: { chain: Promise<unknown>; epoch: number }, sentence: string): void {
+    const epoch = st.epoch;
+    st.chain = st.chain
+      .then(async () => {
+        const settings = getSettings();
+        const provider = settings.ttsProvider ?? 'piper';
+        const wav =
+          provider === 'qwen'
+            ? await qwenSynth(sentence, settings.ttsQwenVoice ?? DEFAULT_QWEN_VOICE)
+            : await piperSynth(sentence, settings.ttsPiperVoiceZh ?? DEFAULT_VOICE_ZH);
+        if (st.epoch !== epoch) return; // 已被新 turn 作废
+        this.broadcast(sid, { type: 'tts-frame', sessionId: sid, data: wav.toString('base64') });
+      })
+      .catch(() => undefined);
+  }
+
+  /** 新 turn:作废在途合成(epoch 递增)+ 切句器重置,旧句子不再下发 */
+  private ttsStreamCancelTurn(sid: string): void {
+    const st = this.ttsTurns.get(sid);
+    if (st) {
+      st.epoch += 1;
+      st.streamer = new SentenceStream();
+    }
+  }
+
+  /** chunk/turn-done 喂流式播报(挂在 wireEvents 的总线上) */
+  private ttsStreamFeed(sid: string, kind: string, text: string): void {
+    if (getSettings().ttsEnabledRemote === false) return;
+    if (kind === 'turn-done') {
+      const st = this.ttsTurns.get(sid);
+      if (!st) return;
+      for (const tail of st.streamer.flush()) {
+        const clean = toSpeechText(tail);
+        if (clean) this.ttsStreamPushSentence(sid, st, clean);
+      }
+      this.ttsTurns.delete(sid); // 轮次结束,状态随之下轮重建
+      return;
+    }
+    if (kind !== 'text') return;
+    const st = this.ttsTurns.get(sid) ?? { streamer: new SentenceStream(), chain: Promise.resolve(), epoch: 0 };
+    this.ttsTurns.set(sid, st);
+    for (const sentence of st.streamer.push(text)) {
+      const clean = toSpeechText(sentence);
+      if (clean) this.ttsStreamPushSentence(sid, st, clean);
+    }
+  }
+
+  /** 是否有手机客户端在线(P2 扇出跟随:无人时跳过 wav 合成,不浪费) */
+  hasClients(): boolean {
+    return this.sseClients.size > 0;
+  }
+
+  /** 桌面播报 fanout 出的句子 wav 推给手机(SSE speech-follow 事件) */
+  broadcastSpeechFollow(file: string, turn: string, seq: number): void {
+    this.broadcast(null, { type: 'speech-follow', file, turn, seq });
+  }
   private unsubscribe: (() => void) | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
 
@@ -140,7 +224,7 @@ export class RemoteBridge {
     }
     // HTTPS 双栈(语音前置:iOS Web Speech 需 secure context);证书失败只关 HTTPS,HTTP 不受影响
     try {
-      this.certs = await ensureRemoteCerts(this.lanIps());
+      this.certs = await ensureRemoteCerts(this.certIps());
       const baseHttps = this.configuredHttpsPort();
       for (let port = baseHttps; port < baseHttps + 10; port++) {
         if (await this.tryListenHttps(port)) {
@@ -217,6 +301,28 @@ export class RemoteBridge {
     return ips;
   }
 
+  /**
+   * 证书 SAN 候选 IP:在线接口 + tailnet IPv4(`tailscale ip -4`)。
+   * Tailscale 未连接时接口枚举拿不到 100.x,但 CLI 仍能返回本机 tailnet IP,
+   * 保证重启 App 时 Tailscale 未开也不会签出缺 tailnet IP 的证书。
+   */
+  certIps(): string[] {
+    const ips = new Set(this.lanIps());
+    for (const bin of ['tailscale', '/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
+      try {
+        const out = execFileSync(bin, ['ip', '-4'], { timeout: 3000, encoding: 'utf8' });
+        for (const line of out.split('\n')) {
+          const ip = line.trim();
+          if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) ips.add(ip);
+        }
+        break;
+      } catch {
+        // 该路径不存在或未登录,试下一个
+      }
+    }
+    return [...ips];
+  }
+
   // ---------- 配对码 ----------
 
   /** 当前有效码(没有/过期则新生成);供 rm:get-info 与 /api/pair 校验共用 */
@@ -267,6 +373,11 @@ export class RemoteBridge {
   /** sa:event 转发到手机端全局 SSE 通道(契约:{type:'sa', saKind, taskId?, at?}) */
   notifySaEvent(payload: { kind: 'inbox' | 'patrol' | 'decision' | 'tasks'; taskId?: string; at?: number }): void {
     this.broadcast(null, { type: 'sa', saKind: payload.kind, taskId: payload.taskId, at: payload.at });
+  }
+
+  /** tasks/radar 数据变更轻量通知(移动端自己重拉;design/design-mobile-today-sa.md) */
+  notifyDataChanged(kind: 'tasks-changed' | 'radar-changed'): void {
+    this.broadcast(null, { type: kind });
   }
 
   // ---------- 鉴权 ----------
@@ -374,6 +485,96 @@ export class RemoteBridge {
       // 提示词预设(悬浮窗 chips 同款,settings modes 模块)
       promptModes: listModes().map((m) => ({ id: m.id, icon: m.icon, name: m.name })),
     };
+  }
+
+  /** radar items 的 url 白名单集合(每次调用现算,简单可靠);条目题图(image)一并放行,手机端经 /api/proxy 加载 */
+  private radarAllowedUrls(): Set<string> {
+    const urls = new Set<string>();
+    for (const r of listRadars()) {
+      for (const item of r.items) {
+        if (item.url) urls.add(item.url);
+        if (item.image) urls.add(item.image);
+      }
+    }
+    return urls;
+  }
+
+  /** 详情抽屉代理:仅代理 radar items 里的 url;HTML 剥 XFO/CSP + 注 <base>,非 HTML 透传 */
+  /** og:image 解析缓存(Today 信息流卡片图;负结果也缓存避免重复抓取) */
+  private ogCache = new Map<string, string | null>();
+
+  /** GET /api/og?url= → {image} | {image:null};仅放行 radar items 白名单(与 /api/proxy 同闸) */
+  private async handleOgImage(url: URL, res: http.ServerResponse): Promise<void> {
+    const target = url.searchParams.get('url') ?? '';
+    if (!/^https?:\/\//i.test(target)) return this.sendJson(res, 400, { error: 'invalid url' });
+    if (!this.radarAllowedUrls().has(target)) return this.sendJson(res, 403, { error: 'url 不在 radar items 白名单内' });
+    if (this.ogCache.has(target)) return this.sendJson(res, 200, { image: this.ogCache.get(target) });
+    let image: string | null = null;
+    try {
+      const r = await net.fetch(target, {
+        headers: { 'User-Agent': 'kimi-float-radar/1.0', Accept: 'text/html' },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const html = (await r.text()).slice(0, 512 * 1024);
+      const m =
+        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i.exec(html) ??
+        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i.exec(html) ??
+        /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i.exec(html);
+      if (m?.[1]) image = new URL(m[1], target).toString(); // 相对路径按页面 URL 解析
+    } catch {
+      image = null; // 抓取失败按无图处理,缓存负结果
+    }
+    if (this.ogCache.size > 500) this.ogCache.delete(this.ogCache.keys().next().value!);
+    this.ogCache.set(target, image);
+    return this.sendJson(res, 200, { image });
+  }
+
+  private async handleProxy(url: URL, res: http.ServerResponse, deviceName: string): Promise<void> {
+    const target = url.searchParams.get('url') ?? '';
+    if (!/^https?:\/\//i.test(target)) return this.sendJson(res, 400, { error: 'invalid url(仅 http/https)' });
+    if (!this.radarAllowedUrls().has(target)) return this.sendJson(res, 403, { error: 'url 不在 radar items 白名单内' });
+
+    const MAX_BODY = 8 * 1024 * 1024;
+    let current = target;
+    try {
+      // net.fetch = Chromium 网络栈,自动尊重系统代理(裸 Node fetch 直连超时根因);
+      // 重定向用默认 follow(manual 在 Chromium 下返回 opaque-redirect,读不到 Location);
+      // r.url 是重定向后的最终 URL,供 <base> 使用
+      const r = await net.fetch(current, {
+        headers: { 'User-Agent': 'kimi-float-radar/1.0', Accept: 'text/html,application/pdf,image/*,*/*' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const finalRes: Response = r;
+      if (r.url) current = r.url;
+      const contentType = finalRes.headers.get('content-type') ?? 'application/octet-stream';
+      const buf = Buffer.from(await finalRes.arrayBuffer());
+      const body = buf.length > MAX_BODY ? buf.subarray(0, MAX_BODY) : buf;
+      recordSignal('remote', `[${deviceName}] 代理 ${target.slice(0, 80)} → ${finalRes.status}`);
+
+      const headers: Record<string, string | number> = { 'Content-Length': body.length };
+      if (contentType.includes('text/html')) {
+        let html = body.toString('utf8');
+        // 移除 CSP meta 标签(XFO 只在响应头,代理天然不过)
+        html = html.replace(/<meta\s+http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi, '');
+        // <head> 后注 <base> 保相对路径资源(用重定向后的最终 URL)
+        const baseTag = `<base href="${current.replace(/"/g, '&quot;')}">`;
+        if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => `${m}${baseTag}`);
+        else html = baseTag + html;
+        headers['Content-Type'] = 'text/html; charset=utf-8';
+        const htmlBuf = Buffer.from(html, 'utf8');
+        headers['Content-Length'] = htmlBuf.length;
+        res.writeHead(finalRes.status, headers as never);
+        res.end(htmlBuf);
+      } else {
+        // 非 HTML(pdf/图片等):透传 content-type 与 body
+        headers['Content-Type'] = contentType;
+        res.writeHead(finalRes.status, headers as never);
+        res.end(body);
+      }
+    } catch (err) {
+      recordSignal('remote', `[${deviceName}] 代理失败 ${target.slice(0, 60)}: ${String(err).slice(0, 80)}`);
+      return this.sendJson(res, 502, { error: '目标不可达' });
+    }
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -494,6 +695,78 @@ export class RemoteBridge {
       return this.sendJson(res, 200, { ok: true });
     }
 
+    // ---- AI Usecase 收藏(外部案例服务的本地收藏状态) ----
+    if (url.pathname === '/api/usecase-favs' && method === 'GET') {
+      const favs = listUcFavs().map((r) => ({ id: r.id, item: r.item ? JSON.parse(r.item) : null, at: r.at }));
+      return this.sendJson(res, 200, { favs });
+    }
+    if (url.pathname === '/api/usecase-fav' && method === 'POST') {
+      const body = await this.readBody(req);
+      const id = String(body.id ?? '');
+      if (!id) return this.sendJson(res, 400, { error: 'missing id' });
+      if (body.fav === true) {
+        setUcFav(id, body.item ?? null);
+        recordSignal('remote', `[${device.name}] 收藏 UC:${id.slice(0, 30)}`);
+      } else if (body.fav === false) {
+        deleteUcFav(id);
+        recordSignal('remote', `[${device.name}] 取消收藏 UC:${id.slice(0, 30)}`);
+      } else {
+        return this.sendJson(res, 400, { error: 'fav must be boolean' });
+      }
+      return this.sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 详情抽屉代理(design/design-mobile-today-sa.md:HN/arXiv 发 XFO,iframe 被拦) ----
+    if (url.pathname === '/api/proxy' && method === 'GET') {
+      return this.handleProxy(url, res, device.name);
+    }
+
+    // Today 信息流卡片图:og:image 解析(同 proxy 白名单)
+    if (url.pathname === '/api/og' && method === 'GET') {
+      return this.handleOgImage(url, res);
+    }
+
+    // AI Usecase 案例流代理(手机 https 页面直连 http:7788 会被混合内容拦截,必须同源转发)
+    if (url.pathname === '/api/usecase' && method === 'GET') {
+      try {
+        const upstream = await net.fetch(`http://127.0.0.1:7788/api/cases${url.search}`, {
+          headers: { 'User-Agent': 'kimi-float-radar/1.0' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await upstream.text();
+        res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      } catch {
+        return this.sendJson(res, 502, { error: '案例服务未启动,请在桌面启动 ai-case-platform' });
+      }
+    }
+
+    // AI Usecase facets 代理(场景/产品筛选项;与 /api/usecase 同款转发 + 502 兜底)
+    if (url.pathname === '/api/usecase-facets' && method === 'GET') {
+      try {
+        const upstream = await net.fetch('http://127.0.0.1:7788/api/cases/facets', {
+          headers: { 'User-Agent': 'kimi-float-radar/1.0' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await upstream.text();
+        res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      } catch {
+        return this.sendJson(res, 502, { error: '案例服务未启动,请在桌面启动 ai-case-platform' });
+      }
+    }
+
+    // 已归档会话列表(抽屉底部「已归档」入口;恢复走 /api/sessions/archive archived:false)
+    if (url.pathname === '/api/archived' && method === 'GET') {
+      const tree = this.deps.scan();
+      const sessions = tree.projects
+        .filter((p) => p.bucket === 'archive')
+        .flatMap((p) => p.sessions.map((s) => ({ ...s, project: p.name ?? p.dirName })));
+      return this.sendJson(res, 200, { sessions });
+    }
+
     if (url.pathname === '/api/tree' && method === 'GET') {
       const tree = this.deps.scan();
       // 归档组不下发给手机(§P1 只看活跃)
@@ -510,14 +783,27 @@ export class RemoteBridge {
     if (url.pathname === '/api/prompt' && method === 'POST') {
       const body = await this.readBody(req);
       const sid = String(body.sid ?? '');
+      this.ttsStreamCancelTurn(sid); // barge-in:新 prompt 作废该会话在途播报
       const text = String(body.text ?? '');
       if (!sid || !text.trim()) return this.sendJson(res, 400, { error: 'missing sid/text' });
       if (this.deps.acp.isHeld(sid)) return this.sendJson(res, 423, { error: 'held' }); // 铁律:终端接管中
       if (this.deps.acp.isBusy(sid)) return this.sendJson(res, 409, { error: 'busy' }); // kimi 同 session 不并发
       // modeId(提示词预设 chips):按 id 从 settings modes 取 prompt 文本注入(同悬浮窗路径)
       const modeId = typeof body.modeId === 'string' ? body.modeId : null;
-      const modePrompt = modeId ? (findMode(modeId)?.prompt ?? null) : null;
+      let modePrompt = modeId ? (findMode(modeId)?.prompt ?? null) : null;
       if (modeId && !modePrompt) return this.sendJson(res, 400, { error: `unknown modeId: ${modeId}` });
+      // @ Mention(可选):先确保授权,再注入上下文(与桌面 IPC.prompt 同一管线)
+      const mentions = Array.isArray(body.mentions) ? (body.mentions as MentionToken[]) : null;
+      if (mentions && mentions.length > 0) {
+        for (const t of mentions) {
+          if (typeof t?.sid !== 'string' || typeof t?.cwd !== 'string') return this.sendJson(res, 400, { error: 'invalid mention item(need {sid,title,cwd})' });
+          this.deps.acp.grantMention(sid, t);
+        }
+        const contextText = await this.deps.resolveMentions(sid, mentions);
+        modePrompt = modePrompt ? `${modePrompt}
+
+${contextText}` : contextText;
+      }
       // images(base64 多图):校验结构,上限 10(acp.ts 侧另有截断兜底)
       let images: { data: string; mimeType: string }[] | null = null;
       if (body.images !== undefined) {
@@ -552,6 +838,52 @@ export class RemoteBridge {
     }
 
     // 新建会话(手机与桌面平权:工厂 ensureSession 路径;cwd 必填,为当前项目目录)
+    // Today assign 的专属解读 session:独立 today-inbox 项目目录,复用不新建(design/design-mobile-today-sa.md)
+    if (url.pathname === '/api/inbox-session' && method === 'POST') {
+      const cwd = path.join(wbRoot(), 'today-inbox');
+      fs.mkdirSync(cwd, { recursive: true });
+      const known = new Set<string>();
+      for (const proj of this.deps.scan().projects) for (const sess of proj.sessions) known.add(sess.id);
+      let sid = getSettings().inboxSessionId ?? '';
+      if (!sid || !known.has(sid)) {
+        const r = await this.deps.acp.newChannelSession({ cwd });
+        sid = r.sessionId;
+        saveSettings({ inboxSessionId: sid });
+        recordSignal('remote', `[${device.name}] 创建信号解读 session ${sid.slice(0, 20)}`);
+      }
+      return this.sendJson(res, 200, { sessionId: sid, cwd });
+    }
+
+    // 会话改名(手机端;与桌面 ch:rename-session 同源 upsert)
+    if (url.pathname === '/api/sessions/rename' && method === 'POST') {
+      const body = await this.readBody(req);
+      const sid = String(body.sid ?? '');
+      const title = String(body.title ?? '').trim();
+      if (!sid || !title) return this.sendJson(res, 400, { error: 'missing sid/title' });
+      const prev = getSessionIndex().find((x) => x.sessionId === sid);
+      upsertSession({
+        sessionId: sid,
+        title,
+        cwd: prev?.cwd ?? '',
+        createdAt: prev?.createdAt ?? Date.now(),
+        updatedAt: Date.now(),
+        kind: prev?.kind,
+        titleCustom: true,
+      });
+      recordSignal('remote', `[${device!.name}] 改名 ${sid.slice(0, 12)} → ${title.slice(0, 30)}`);
+      return this.sendJson(res, 200, { ok: true });
+    }
+
+    // 会话归档/恢复(手机端右滑归档;归档组本来就不下发,树重拉即隐藏)
+    if (url.pathname === '/api/sessions/archive' && method === 'POST') {
+      const body = await this.readBody(req);
+      const sid = String(body.sid ?? '');
+      if (!sid) return this.sendJson(res, 400, { error: 'missing sid' });
+      setChannelArchived(sid, body.archived !== false);
+      recordSignal('remote', `[${device.name}] ${body.archived === false ? '恢复' : '归档'}会话 ${sid.slice(0, 20)}`);
+      return this.sendJson(res, 200, { ok: true });
+    }
+
     if (url.pathname === '/api/new-session' && method === 'POST') {
       const body = await this.readBody(req);
       const cwd = String(body.cwd ?? '');
@@ -569,6 +901,19 @@ export class RemoteBridge {
     // 提示词预设完整清单(带 prompt 文本,渲染层只读;session-config 里的精简版保留兼容)
     if (url.pathname === '/api/prompt-modes' && method === 'GET') {
       return this.sendJson(res, 200, listModes().map((m) => ({ id: m.id, icon: m.icon, name: m.name, prompt: m.prompt })));
+    }
+
+    // 模式配置(Kiki 与悬浮窗设置同源:saveMode/deleteMode 复用 store)
+    if (url.pathname === '/api/modes/save' && method === 'POST') {
+      const body = await this.readBody(req);
+      return this.sendJson(res, 200, saveMode(body as unknown as Parameters<typeof saveMode>[0]));
+    }
+    if (url.pathname === '/api/modes/delete' && method === 'POST') {
+      const body = await this.readBody(req);
+      const id = String(body.id ?? '');
+      if (!id) return this.sendJson(res, 400, { error: 'missing id' });
+      recordSignal('remote', `[${device!.name}] 删除模式 ${id}`);
+      return this.sendJson(res, 200, deleteMode(id));
     }
 
     if (url.pathname === '/api/session-config' && method === 'GET') {
@@ -617,15 +962,62 @@ export class RemoteBridge {
       return this.sendJson(res, 200, { ok: true });
     }
 
-    // ---- TTS 语音回复(piper 本地合成;契约:audio/wav | 503) ----
-    if (url.pathname === '/api/tts' && method === 'POST') {
+    // ---- TTS 音色配置(Kiki 设置页用;qwen 音色全局生效,桌面/手机同源) ----
+    if (url.pathname === '/api/tts-voices' && method === 'GET') {
+      return this.sendJson(res, 200, {
+        provider: getSettings().ttsProvider ?? 'piper',
+        voices: [...QWEN_VOICES, ...(baseModelReady() ? listCloneVoices().map((v) => ({ id: v.id, label: v.label })) : [])],
+        current: getSettings().ttsQwenVoice ?? DEFAULT_QWEN_VOICE,
+      });
+    }
+    if (url.pathname === '/api/tts-voice' && method === 'POST') {
       const body = await this.readBody(req);
-      const text = String(body.text ?? '').slice(0, 2000); // 超长截断
-      if (!text.trim()) return this.sendJson(res, 400, { error: 'missing text' });
-      const voiceId =
-        (typeof body.voiceId === 'string' && body.voiceId) || getSettings().ttsPiperVoiceZh || DEFAULT_VOICE_ZH;
+      const voice = String(body.voice ?? '');
+      const known = QWEN_VOICES.some((v) => v.id === voice) || listCloneVoices().some((v) => v.id === voice);
+      if (!known) return this.sendJson(res, 400, { error: 'unknown voice' });
+      saveSettings({ ttsQwenVoice: voice });
+      return this.sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 桌面播报扇出的句子 wav(P2 跟随):一次性取读后删除 ----
+    if (url.pathname === '/api/tts-follow' && method === 'GET') {
+      const file = url.searchParams.get('file') ?? '';
+      if (!/^[\w.-]+\.wav$/.test(file)) return this.sendJson(res, 400, { error: 'bad file' });
+      const full = path.join(app.getPath('userData'), 'tts', 'qwen-out', file);
       try {
-        const wav = await piperSynth(text, voiceId);
+        const buf = fs.readFileSync(full);
+        fs.rm(full, { force: true }, () => undefined);
+        res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': buf.length });
+        res.end(buf);
+      } catch {
+        return this.sendJson(res, 404, { error: 'gone' });
+      }
+      return;
+    }
+
+    // ---- TTS 预处理:清洗 + 分句(与桌面 speak 同一套),手机端拿句列表逐句预取消耗 ----
+    if (url.pathname === '/api/tts-prepare' && method === 'POST') {
+      if (getSettings().ttsEnabledRemote === false) return this.sendJson(res, 503, { error: 'remote-tts-disabled' });
+      const body = await this.readBody(req);
+      const text = toSpeechText(String(body.text ?? '').slice(0, 2000));
+      return this.sendJson(res, 200, { sentences: text.trim() ? splitSpeechSentences(text) : [] });
+    }
+
+    // ---- TTS 语音回复(本地合成;契约:audio/wav | 503);provider=qwen 走 Qwen3-TTS,否则 piper ----
+    if (url.pathname === '/api/tts' && method === 'POST') {
+      if (getSettings().ttsEnabledRemote === false) return this.sendJson(res, 503, { error: 'remote-tts-disabled' });
+      const body = await this.readBody(req);
+      const text = toSpeechText(String(body.text ?? '').slice(0, 2000)); // 统一清洗(与桌面同源)
+      if (!text.trim()) return this.sendJson(res, 400, { error: 'missing text' });
+      try {
+        let wav: Buffer;
+        if (getSettings().ttsProvider === 'qwen') {
+          wav = await qwenSynth(text, getSettings().ttsQwenVoice ?? DEFAULT_QWEN_VOICE);
+        } else {
+          const voiceId =
+            (typeof body.voiceId === 'string' && body.voiceId) || getSettings().ttsPiperVoiceZh || DEFAULT_VOICE_ZH;
+          wav = await piperSynth(text, voiceId);
+        }
         res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': wav.length });
         res.end(wav);
       } catch (err) {
@@ -773,6 +1165,151 @@ export class RemoteBridge {
         modelOptions: s.modelOptions ?? [],
         ttsEnabled: s.ttsEnabled !== false,
       });
+    }
+
+    // ---- Today tab:radar(design/design-mobile-today-sa.md §1) ----
+    if (url.pathname === '/api/radar/list' && method === 'GET') {
+      // items 全量返回,未读优先排序移动端自己做
+      return this.sendJson(res, 200, listRadars());
+    }
+    // radar 配置管理(移动端调频率/删源;对齐桌面 wbRadarSave/wbRadarDelete)
+    if (url.pathname === '/api/radar/save' && method === 'POST') {
+      const body = await this.readBody(req);
+      return this.sendJson(res, 200, { radars: saveRadar(body as unknown as Parameters<typeof saveRadar>[0]) });
+    }
+    if (url.pathname === '/api/radar/delete' && method === 'POST') {
+      const body = await this.readBody(req);
+      const id = String(body.id ?? '');
+      if (!id) return this.sendJson(res, 400, { error: 'missing id' });
+      recordSignal('remote', `[${device.name}] 删除 radar ${id}`);
+      return this.sendJson(res, 200, { radars: deleteRadar(id) });
+    }
+
+    if (url.pathname === '/api/radar/refresh' && method === 'POST') {
+      const body = (await this.readBody(req).catch(() => ({}))) as { id?: string };
+      const id = typeof body.id === 'string' ? body.id : null;
+      const result = id ? await runRadarNow(id) : await refreshEnabledRadars();
+      recordSignal('remote', `[${device.name}] 雷达刷新${id ? `(${id})` : '(全部)'}`);
+      this.notifyDataChanged('radar-changed');
+      return this.sendJson(res, 200, result);
+    }
+    if (url.pathname === '/api/radar/item' && method === 'POST') {
+      const body = await this.readBody(req);
+      const radarId = String(body.radarId ?? '');
+      const itemId = String(body.itemId ?? '');
+      if (!radarId || !itemId) return this.sendJson(res, 400, { error: 'missing radarId/itemId' });
+      const patch: { read?: boolean; favorite?: boolean } = {};
+      if (typeof body.read === 'boolean') patch.read = body.read;
+      if (typeof body.favorite === 'boolean') patch.favorite = body.favorite;
+      if (patch.read === undefined && patch.favorite === undefined) return this.sendJson(res, 400, { error: 'nothing to update(read/favorite)' });
+      updateRadarItem(radarId, itemId, patch);
+      this.notifyDataChanged('radar-changed');
+      return this.sendJson(res, 200, { ok: true });
+    }
+
+    // ---- Today tab:tasks(task-flow 数据层,与桌面同一份) ----
+    if (url.pathname === '/api/tasks/list' && method === 'GET') {
+      return this.sendJson(res, 200, { tasks: listTasks(), projects: listProjects() });
+    }
+    if (url.pathname === '/api/tasks/save' && method === 'POST') {
+      const body = await this.readBody(req);
+      if (!body || typeof body.title !== 'string' || !body.title.trim()) return this.sendJson(res, 400, { error: 'missing task.title' });
+      const tasks = saveTask(body as unknown as Parameters<typeof saveTask>[0]);
+      recordSignal('remote', `[${device.name}] 保存任务:${body.title.slice(0, 40)}`);
+      this.notifyDataChanged('tasks-changed');
+      return this.sendJson(res, 200, tasks);
+    }
+    if (url.pathname === '/api/tasks/delete' && method === 'POST') {
+      const body = await this.readBody(req);
+      const id = String(body.id ?? '');
+      if (!id) return this.sendJson(res, 400, { error: 'missing id' });
+      const tasks = deleteTask(id);
+      recordSignal('remote', `[${device.name}] 删除任务 ${id}`);
+      this.notifyDataChanged('tasks-changed');
+      return this.sendJson(res, 200, tasks);
+    }
+
+    // quick add 自然语言解析(雷达结构化同款管线,utility session 复用不新建)
+    if (url.pathname === '/api/tasks/parse' && method === 'POST') {
+      const body = await this.readBody(req);
+      const text = String(body.text ?? '').trim();
+      if (!text) return this.sendJson(res, 400, { error: 'missing text' });
+      const today = new Date();
+      const weekday = ['日', '一', '二', '三', '四', '五', '六'][today.getDay()];
+      const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      const projNames = listProjects().map((p) => p.name);
+      const prompt = [
+        `今天是 ${dateStr} 周${weekday}。用户快速记录了一条待办:「${text.slice(0, 500)}」`,
+        '请解析为一个 JSON 对象,只输出 JSON,不要输出任何其他文字:',
+        '{"title": string, "dueDate": string|null, "priority": string|null, "projectName": string|null}',
+        '规则:',
+        '- 今天/明天/后天/周X(周一~周日)/具体日期(如 12月5日、12/5)→ dueDate 转 ISO(YYYY-MM-DD);「今天」默认今天。无时间信息 → null。',
+        "- p1/!最高/最高/紧急/urgent → 'p1';p2/!高/高/high → 'p2';p3/!中/中/medium → 'p3';p4/!低/低/low → 'p4';无 → null。",
+        '- #xx → projectName(xx 原文)。现有项目名列表:' + JSON.stringify(projNames) + ';若可匹配请用列表中的精确名字,匹配不上也原样返回。',
+        '- title 为去除时间/优先级标记后的待办内容(保留 #项目名)。',
+        '只返回这个 JSON 对象。',
+      ].join('\n');
+      const fallback = { title: text, dueDate: null, priority: null, projectName: null };
+      try {
+        const reply = await this.deps.acp.askOnce(prompt, 60_000);
+        const fence = reply.match(/```(?:json)?\s*([\s\S]*?)```/);
+        const candidate = (fence ? fence[1] : reply).trim();
+        const parsed = JSON.parse(candidate) as { title?: unknown; dueDate?: unknown; priority?: unknown; projectName?: unknown };
+        const out = {
+          title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim().slice(0, 300) : fallback.title,
+          dueDate: typeof parsed.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.dueDate) ? parsed.dueDate : null,
+          priority: typeof parsed.priority === 'string' && ['p1', 'p2', 'p3', 'p4'].includes(parsed.priority) ? parsed.priority : null,
+          projectName: typeof parsed.projectName === 'string' && parsed.projectName.trim() ? parsed.projectName.trim() : null,
+        };
+        return this.sendJson(res, 200, out);
+      } catch {
+        return this.sendJson(res, 200, fallback); // 解析失败兜底:原文标题
+      }
+    }
+
+    // 交给 SA(服务端组装指派;design-mobile-today-sa §2)
+    if (url.pathname === '/api/tasks/assign' && method === 'POST') {
+      const body = await this.readBody(req);
+      const id = String(body.id ?? '');
+      if (!id) return this.sendJson(res, 400, { error: 'missing id' });
+      const task = listTasks().find((t) => t.id === id);
+      if (!task) return this.sendJson(res, 404, { error: '任务不存在' });
+      const saSid = await this.deps.sa.getSession();
+      if (this.deps.acp.isBusy(saSid)) return this.sendJson(res, 200, { ok: false, busy: true });
+      const projName = task.projectId ? (listProjects().find((p) => p.id === task.projectId)?.name ?? task.projectId) : '(无项目)';
+      const assignPrompt = `【老板指派·todo】${task.title}(项目:${projName},todo_id:${task.id})。请处理这条待办;完成后调用 todo_done 工具回勾。`;
+      this.deps.acp.prompt(saSid, assignPrompt, null, null).catch((err) => {
+        console.warn('[remote] assign prompt failed:', err);
+        this.broadcast(saSid, { type: 'error', sessionId: saSid, error: String(err) });
+      });
+      // 已派出标记(tags + sa-assigned,幂等去重)
+      const tags = [...(task.tags ?? [])];
+      if (!tags.includes('sa-assigned')) tags.push('sa-assigned');
+      saveTask({ ...task, tags });
+      recordSignal('remote', `[${device.name}] 指派 todo:${task.title.slice(0, 40)} → SA`);
+      this.notifyDataChanged('tasks-changed');
+      return this.sendJson(res, 200, { ok: true });
+    }
+
+    // @ Mention 授权(design/design-at-mention.md)
+    if (url.pathname === '/api/mentions/grant' && method === 'POST') {
+      const body = await this.readBody(req);
+      const currentSid = String(body.currentSid ?? '');
+      const token = body.token as MentionToken | undefined;
+      const action = String(body.action ?? '');
+      if (!currentSid || !token || typeof token.sid !== 'string' || typeof token.cwd !== 'string') {
+        return this.sendJson(res, 400, { error: 'missing currentSid/token{sid,cwd}' });
+      }
+      if (action === 'revoke') this.deps.acp.revokeMention(currentSid, token);
+      else if (action === 'grant') this.deps.acp.grantMention(currentSid, token);
+      else return this.sendJson(res, 400, { error: "action must be 'grant'|'revoke'" });
+      recordSignal('remote', `[${device.name}] @ ${action === 'revoke' ? '撤销授权' : '授权'} ${token.sid.slice(0, 16)} → ${currentSid.slice(0, 16)}`);
+      return this.sendJson(res, 200, { ok: true });
+    }
+    if (url.pathname === '/api/mentions/grants' && method === 'GET') {
+      const sid = url.searchParams.get('sid') ?? '';
+      if (!sid) return this.sendJson(res, 400, { error: 'missing sid' });
+      return this.sendJson(res, 200, this.deps.acp.getMentionGrants(sid));
     }
 
     if (url.pathname === '/api/events' && method === 'GET') {

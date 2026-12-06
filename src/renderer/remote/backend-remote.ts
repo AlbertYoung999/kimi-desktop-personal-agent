@@ -6,7 +6,7 @@
  * lastLoad 缓存最近一次 open-session 结果,宿主(moon 模式)免二次调用直接同步。
  */
 
-import type { ChatBackend, ChatBackendImage } from '../shared/chat-backend';
+import type { ChatBackend, ChatBackendImage, MentionGroup } from '../shared/chat-backend';
 
 // ---------- SSE 事件联合(契约 + 20261122 配置回传三类) ----------
 
@@ -27,7 +27,9 @@ export type RemoteSseEvent =
   | { type: 'session-mode'; sessionId: string; modeId: string | null }
   | { type: 'session-model'; sessionId: string; model: string }
   | { type: 'session-thinking'; sessionId: string; thinking: string }
-  | { type: 'error'; sessionId?: string; error: string };
+  | { type: 'error'; sessionId?: string; error: string }
+  | { type: 'speech-follow'; file: string; turn: string; seq: number }
+  | { type: 'tts-frame'; sessionId: string; data: string };
 
 // ---------- SSE 封装(断线退避;与宿主原实现同款) ----------
 
@@ -273,8 +275,32 @@ export function createRemoteBackend(opts: {
         const r = await post<{ sessionId: string }>('/api/new-session', { cwd });
         return { sessionId: r.sessionId, cwd, title: '', createdAt: Date.now(), updatedAt: Date.now() };
       },
-      prompt: (sid, text, modeId, images) =>
-        post('/api/prompt', { sid, text, ...(modeId ? { modeId } : {}), ...(images?.length ? { images } : {}) }).then(() => undefined),
+      prompt: (sid, text, modeId, images, mentions) =>
+        post('/api/prompt', {
+          sid,
+          text,
+          ...(modeId ? { modeId } : {}),
+          ...(images?.length ? { images } : {}),
+          // @ mention token 列表(design/design-at-mention.md;注入/授权由主进程处理)
+          ...(mentions?.length ? { mentions } : {}),
+        }).then(() => undefined),
+      async mentionScan(): Promise<MentionGroup[]> {
+        const tree = await getJson<{
+          projects: {
+            cwd: string;
+            dirName: string;
+            name?: string;
+            sessions: { id: string; title: string; updatedAt: number }[];
+          }[];
+        }>('/api/tree');
+        return tree.projects.map((p) => ({
+          project: p.name ?? p.dirName,
+          path: p.cwd,
+          sessions: p.sessions.map((s) => ({ sid: s.id, title: s.title, updatedAt: s.updatedAt, cwd: p.cwd })),
+        }));
+      },
+      mentionGrant: (currentSid, m, action) =>
+        post('/api/mentions/grant', { currentSid, token: m, action }).then(() => undefined),
       cancel: (sid) => post('/api/cancel', { sid }).then(() => undefined),
       respondPermission(requestId, approved, _remember, _sessionId, optionId) {
         // 主进程按 optionId 直选;布尔 approved/remember 语义忽略(契约)

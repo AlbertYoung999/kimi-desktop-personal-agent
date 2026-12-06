@@ -226,6 +226,10 @@ const AGENTS_MD = `# Super Agent(分身 GM)
 - **视觉验收**:凡涉及 UI/页面的任务,acceptance 必须包含视觉预期(布局/样式要点),verify 时用 visual_check 截图并亲眼看图判断,不允许只过代码机检。
 
 ${V2_SECTION}
+
+## 老板指派 todo(任务段融合)
+
+收到【老板指派·todo】类消息时:按指派处理;交付后调用 todo_done(todo_id 在消息里)回勾老板的 todo 列表;找不到该工具或调用失败,在回复里说明,别默默完事。
 `;
 
 const MEMORY_MD = `# SA 长期记忆
@@ -331,6 +335,10 @@ function migrateAgentsMd(dir: string): void {
     if (!content.includes('消息落点矩阵')) {
       // v2 闭环节(GM 职责/Playbook/落点矩阵/说人话/交付标记),整节追加到文件尾
       content = `${content.trimEnd()}\n\n${V2_SECTION.trim()}\n`;
+    }
+    if (!content.includes('todo_done')) {
+      // 老板指派 todo 指引(幂等追加到文件尾)
+      content = `${content.trimEnd()}\n\n## 老板指派 todo(任务段融合)\n\n收到【老板指派·todo】类消息时:按指派处理;交付后调用 todo_done(todo_id 在消息里)回勾老板的 todo 列表;找不到该工具或调用失败,在回复里说明,别默默完事。\n`;
     }
     fs.writeFileSync(file, content);
   } catch {

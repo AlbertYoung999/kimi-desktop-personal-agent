@@ -1,24 +1,24 @@
 /**
- * 统一 TTS 播报（流式版）：订阅主会话的流式输出，句子级切分 + 串行播报队列。
- * 首音延迟 ≈ 第一句完成时间（通常 1-3s），不再等全文。
+ * 统一 TTS 播报(流式版):订阅主会话的流式输出,出句即推 SpeechHub,服务端流水线边播边合成。
+ * 切句用 src/shared/speech-text.ts 的 SentenceStream(唯一实现,全端共用)。
  *
- * 规则：
- * - 只说完整句（句末标点 。！？!?…\n 且长度 ≥ 4 才出句），turnDone 时 flush 残余
- * - ``` 代码围栏内内容不入语音（围栏可跨 chunk）；thinking（thought chunk）不入语音
- * - 新一轮回合 → 清队列、打断当前播报、从头开始
- * - 播报语言跟随回复内容的主语言（首句判定时锁定，整段统一不切换）
+ * 规则:
+ * - 硬边界出句(过短并入下句),首句放宽以压 TTFT;``` 围栏不入语音;thinking 不入语音
+ * - 新一轮回合 → cancel 旧轮(即刻静音)+ begin 新轮;turnDone → flush 尾句 + end
+ * - turnId 异步就绪前的句子在本地 queue 缓冲,就绪后顺序补发
  */
 
+import { SentenceStream } from '../../../shared/speech-text';
+
 let mainSid: string | null = null;
-let buffer = '';
-let inFence = false;
 let queue: string[] = [];
-let playing = false;
+let turnId: string | null = null;
+let seq = 0;
 let turnActive = false;
-/** 本轮回复的播报语言：跟随回复内容的主语言（首句判定时锁定，整段统一） */
-let turnLang: 'zh' | 'en' | null = null;
-/** 播报门控缓存：总开关 && Zen 开关，每轮回合开始时刷一次（不逐句 invoke） */
+/** 播报门控缓存:总开关 && Zen 开关,每轮回合开始时刷一次(不逐句 invoke) */
 let speakZen = true;
+
+const streamer = new SentenceStream();
 
 async function refreshSpeakGate(): Promise<void> {
   try {
@@ -29,60 +29,25 @@ async function refreshSpeakGate(): Promise<void> {
   }
 }
 
-const SENTENCE_END = /[。！？!?…\n]/;
-
-function detectLang(text: string): 'zh' | 'en' {
-  const letters = text.replace(/[\s\p{P}\p{S}]/gu, '');
-  if (!letters) return 'zh';
-  const cjk = (letters.match(/[一-鿿]/g) ?? []).length;
-  return cjk / letters.length > 0.15 ? 'zh' : 'en';
-}
-
-/** 从 buffer 提取完整句入队 */
-function drainSentences(minLen = 4): void {
-  let out = '';
-  for (let i = 0; i < buffer.length; i++) {
-    const ch = buffer[i];
-    if (buffer.startsWith('```', i)) {
-      inFence = !inFence;
-      i += 2;
-      continue;
-    }
-    if (inFence) continue;
-    out += ch;
-    if (SENTENCE_END.test(ch) && out.trim().length >= minLen) {
-      // 首句出句时锁定本轮声音：按回复内容的主语言判定（不再跟随用户输入）
-      if (turnLang === null) turnLang = detectLang(out);
-      queue.push(out.trim());
-      out = '';
-    }
+function pump(): void {
+  // fire-and-forget:出句即推服务端,流水线边播边合成,句间无缝;
+  // 门控关闭则丢弃整轮队列
+  if (!speakZen || turnId === null) {
+    queue.length = 0;
+    return;
   }
-  buffer = out;
-}
-
-async function pump(): Promise<void> {
-  if (playing) return;
-  playing = true;
-  try {
-    while (queue.length > 0) {
-      // 门控：总开关或 Zen 开关关闭则丢弃本轮队列
-      if (!speakZen) {
-        queue.length = 0;
-        break;
-      }
-      const sentence = queue.shift()!;
-      await window.kimi.ttsSpeak(sentence, turnLang ?? undefined).catch(() => undefined);
-    }
-  } finally {
-    playing = false;
+  while (queue.length > 0) {
+    const sentence = queue.shift()!;
+    window.kimi.speechAppend(turnId, seq++, sentence);
   }
 }
 
 function resetTurn(): void {
-  buffer = '';
-  inFence = false;
+  streamer.flush();
   queue = [];
-  window.kimi.ttsStop();
+  turnId = null;
+  seq = 0;
+  window.kimi.speechCancel(); // barge-in:新输入动作立即静音
 }
 
 export function initVoice(): void {
@@ -93,7 +58,7 @@ export function initVoice(): void {
       mainSid = s.mainSessionId ?? null;
     })
     .catch(() => undefined);
-  // 主会话轮换时同步新 id（否则过滤失效，TTS 静默）
+  // 主会话轮换时同步新 id(否则过滤失效,TTS 静默)
   window.kimi.onMainSession((p) => {
     mainSid = p.sessionId;
   });
@@ -102,25 +67,30 @@ export function initVoice(): void {
   window.kimi.onChunk((e) => {
     if (!isMain(e.sessionId) || e.kind !== 'text') return;
     if (!turnActive) {
-      // 新一轮回合开始（声音在本轮首句出句时按内容判定）
+      // 新一轮回合开始:先 cancel 旧轮,再 begin 新轮(turnId 异步就绪,期间句子先在本地 queue 缓冲)
       resetTurn();
       turnActive = true;
-      turnLang = null;
       void refreshSpeakGate(); // 每轮回合刷一次门控缓存
+      void window.kimi.speechBegin().then((t) => {
+        if (turnActive && turnId === null) {
+          turnId = t;
+          pump(); // flush 缓冲的首批句子
+        }
+      });
     }
-    buffer += e.text;
-    drainSentences();
-    if (queue.length > 0) void pump();
+    for (const sentence of streamer.push(e.text)) queue.push(sentence);
+    if (queue.length > 0 && turnId !== null) pump();
   });
 
   window.kimi.onTurnDone((e) => {
     if (!isMain(e.sessionId)) return;
     turnActive = false;
-    // flush 残余缓冲作为最后一句
-    const tail = buffer.trim();
-    buffer = '';
-    inFence = false;
-    if (tail.length >= 2) queue.push(tail);
-    void pump();
+    // flush 尾句
+    for (const tail of streamer.flush()) queue.push(tail);
+    if (turnId !== null) {
+      pump();
+      window.kimi.speechEnd(turnId);
+    }
+    turnId = null;
   });
 }

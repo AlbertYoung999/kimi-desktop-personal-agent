@@ -1,7 +1,7 @@
 {
   "name": "kimi-desktop-personal-agent",
-  "productName": "Kimi Desktop Personal Agent",
-  "version": "0.9.0",
+  "productName": "Kiki Personal Agent",
+  "version": "0.10.0",
   "description": "Kimi desktop personal agent — voice-first home, self-evolving workbench, ACP client for kimi-code CLI",
   "license": "MIT",
   "author": "AlbertYang",
@@ -24,13 +24,15 @@
     "watch": "concurrently \"tsc -p tsconfig.main.json -w\" \"npm run build:renderer -- --watch\"",
     "start": "npm run build && electron .",
     "postinstall": "chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true",
-    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "dist": "npm run build && electron-builder --mac --dir"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.0.0",
     "concurrently": "^9.0.0",
     "electron": "^37.0.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
   },
@@ -42,5 +44,27 @@
     "better-sqlite3": "^13.0.3",
     "node-pty": "^1.1.0",
     "zod": "^4.4.3"
+  },
+  "build": {
+    "appId": "com.kiki.personal-agent",
+    "productName": "Kiki Personal Agent",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "assets/**",
+      "resources/tray/**",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.icns",
+      "identity": null
+    },
+    "asarUnpack": [
+      "**/*.node"
+    ],
+    "npmRebuild": false
   }
 }

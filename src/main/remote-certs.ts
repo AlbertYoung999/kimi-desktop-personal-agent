@@ -6,8 +6,9 @@ import { wbRoot } from './workbench.js';
 
 /**
  * RemoteBridge HTTPS 的本地证书(prd/PRD-mobile-remote.md §3:iOS Web Speech 需 secure context)。
- * macOS 自带 openssl 生成:自签 CA(10 年)+ 用 CA 签 server 证书(SAN 含 localhost 与局域网 IP),
- * 存 wbRoot()/remote-certs/,已存在则复用。CA 证书经 /ca.pem 下发给手机安装信任。
+ * macOS 自带 openssl 生成:自签 CA(10 年,只生成一次,手机信任一次永久有效)+ 用 CA 签 server
+ * 证书(SAN 含 localhost、局域网 IP 与 tailnet IP),存 wbRoot()/remote-certs/;SAN 变化时自动
+ * 用同一 CA 重签 server 证书,手机无需重新信任。CA 证书经 /ca.pem 下发给手机安装信任。
  */
 
 export interface RemoteCerts {
@@ -55,27 +56,36 @@ function load(caPemPath: string, serverKeyPath: string, serverPemPath: string): 
   };
 }
 
-/** 证书已存在则复用(LAN IP 变化不会重签——换网络环境如需重签,删掉 remote-certs/ 重启即可) */
+/**
+ * CA 只生成一次(手机信任一次永久有效);server 证书按 SAN 变化自动重签
+ * (LAN IP / tailnet IP 变化时重启即自愈,手机无需重新信任 CA)。
+ */
 export async function ensureRemoteCerts(lanIps: string[]): Promise<RemoteCerts> {
   const dir = certsDir();
   const caKey = path.join(dir, 'ca.key');
   const caPem = path.join(dir, 'ca.pem');
   const serverKey = path.join(dir, 'server.key');
   const serverPem = path.join(dir, 'server.pem');
-  if (fs.existsSync(caKey) && fs.existsSync(caPem) && fs.existsSync(serverKey) && fs.existsSync(serverPem)) {
-    return load(caPem, serverKey, serverPem);
+  const sanFile = path.join(dir, 'server-san.txt');
+
+  // 1. 自签 CA(10 年),只生成一次
+  if (!fs.existsSync(caKey) || !fs.existsSync(caPem)) {
+    await openssl([
+      'req', '-x509', '-newkey', 'rsa:2048', '-keyout', caKey, '-out', caPem,
+      '-days', '3650', '-nodes', '-subj', '/CN=Kimi Desktop Remote CA',
+    ]);
+    fs.chmodSync(caKey, 0o600);
+    console.log('[remote-certs] 本地 CA 已生成:', dir);
   }
 
-  // 1. 自签 CA(10 年)
-  await openssl([
-    'req', '-x509', '-newkey', 'rsa:2048', '-keyout', caKey, '-out', caPem,
-    '-days', '3650', '-nodes', '-subj', '/CN=Kimi Desktop Remote CA',
-  ]);
-  // 2. server 私钥 + CSR
+  // 2. SAN 与上次一致则复用;不一致(LAN/tailnet IP 变化)则用同一 CA 重签 server 证书
+  const san = ['DNS:localhost', 'IP:127.0.0.1', ...[...new Set(lanIps)].sort().map((ip) => `IP:${ip}`)].join(',');
+  const prevSan = fs.existsSync(sanFile) ? fs.readFileSync(sanFile, 'utf8') : '';
+  if (fs.existsSync(serverKey) && fs.existsSync(serverPem) && prevSan === san) {
+    return load(caPem, serverKey, serverPem);
+  }
   const csr = path.join(dir, 'server.csr');
   await openssl(['req', '-newkey', 'rsa:2048', '-keyout', serverKey, '-out', csr, '-nodes', '-subj', '/CN=kimi-desktop-remote']);
-  // 3. CA 签 server 证书,SAN 含 localhost 与当前局域网 IP
-  const san = ['DNS:localhost', 'IP:127.0.0.1', ...lanIps.map((ip) => `IP:${ip}`)].join(',');
   const extFile = path.join(dir, 'server-san.cnf');
   fs.writeFileSync(extFile, `subjectAltName=${san}\nextendedKeyUsage=serverAuth\n`);
   await openssl([
@@ -84,8 +94,8 @@ export async function ensureRemoteCerts(lanIps: string[]): Promise<RemoteCerts> 
   ]);
   fs.rmSync(csr, { force: true });
   fs.rmSync(extFile, { force: true });
-  fs.chmodSync(caKey, 0o600);
+  fs.writeFileSync(sanFile, san);
   fs.chmodSync(serverKey, 0o600);
-  console.log('[remote-certs] 本地 CA + 服务证书已生成:', dir);
+  console.log('[remote-certs] server 证书已签发,SAN:', san);
   return load(caPem, serverKey, serverPem);
 }

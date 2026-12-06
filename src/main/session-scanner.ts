@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChannelProject, ChannelSession, ChannelTree } from '../shared/types.js';
 import { allChannelMeta, listChannelProjects, metaGet, metaSet, setChannelArchived } from './db.js';
-import { getSessionIndex } from './store.js';
+import { getSessionIndex, getTrashedSessionIds } from './store.js';
 
 /**
  * SessionScanner(design/design-v7.md §2.1):channel 模式的主数据源。
@@ -214,6 +214,7 @@ export class SessionScanner {
   scan(): ChannelTree {
     const metas = new Map(allChannelMeta().map((m) => [m.session_id, m] as const));
     const index = new Map(getSessionIndex().map((s) => [s.sessionId, s] as const));
+    const trashed = new Set(getTrashedSessionIds()); // trash 的 sid 立即从项目树消失(目录删除是 5 分钟延迟的)
     const manualProjects = listChannelProjects();
     const officialIndex = loadSessionIndex(); // 官方 sessionId → workDir 映射(旧 schema 精确 cwd)
 
@@ -247,6 +248,7 @@ export class SessionScanner {
             continue; // 写入中的半截文件 / 非 session 目录,跳过
           }
           if (state.archived) continue;
+          if (trashed.has(state.id ?? sd)) continue; // 已 trash 的 session 不进树
           // 旧 schema 无 id 字段,用目录名(session_xxx)
           const sid = state.id ?? sd;
           const updatedAt = parseTime(state.updatedAt) ?? parseTime(state.createdAt);
@@ -258,7 +260,7 @@ export class SessionScanner {
             session: {
               id: sid,
               // 旧 schema 直接用 state.title;新 schema 走原回退链
-              title: state.title || idx?.title || lastPrompt.slice(0, 30) || '未命名会话',
+              title: (idx?.titleCustom && idx.title) || state.title || idx?.title || lastPrompt.slice(0, 30) || '未命名会话',
               updatedAt,
               lastPrompt,
               lastMessage: meta?.last_message ?? '',

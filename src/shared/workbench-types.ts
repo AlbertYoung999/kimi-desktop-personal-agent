@@ -90,6 +90,7 @@ export interface NewsItem {
   source: string;
   url: string;
   publishedAt: string; // ISO date string
+  image?: string; // 缩略图 URL(房源类雷达)
   tags: string[];
   read: boolean;
   favorite: boolean;

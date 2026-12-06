@@ -1,11 +1,15 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, shell } from 'electron';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { IPC } from '../shared/types.js';
-import type { AppSettings, GroupConfigPatch, PromptImage, SessionConfigField, VaultEntry } from '../shared/types.js';
+
+// 数据目录钉死(2026-12-06):userData 默认跟随 productName,改名「Kiki Personal Agent」后
+// 打包版会指向全新空目录;显式钉回历史目录,dev/打包/未来改名都共用同一份数据
+app.setPath('userData', path.join(app.getPath('appData'), 'Kimi Desktop Personal Agent'));
+import type { AppSettings, GroupConfigPatch, MentionToken, PromptImage, SessionConfigField, VaultEntry } from '../shared/types.js';
 import { ACPManager } from './acp.js';
 import { runBackup, startBackupSchedule } from './backup.js';
 import { readEvolveLog } from './evolve.js';
@@ -41,12 +45,16 @@ import {
   listTasksStructured,
   readSaFile,
   writeSaFile,
+  sessionDigest,
 } from './super-agent.js';
+import { resolveMentions as resolveMentionTokens } from './mention.js';
 import { createTray } from './tray.js';
 import { sampleSysStats } from './sysstats.js';
-import { speak, stopSpeaking, listTtsVoices, setTtsVoice, previewVoice, setTtsProvider, setTtsPiperVoice } from './tts.js';
+import { speak, stopSpeaking, listTtsVoices, setTtsVoice, previewVoice, setTtsProvider, setTtsPiperVoice, setTtsQwenVoice, prepareQwen, qwenWarm } from './tts.js';
+import { onSpeechFollow, speechAppend, speechBegin, speechCancel, speechEnd } from './tts/qwen.js';
+import { toSpeechText } from './tts.js';
 import { deleteRadar, listRadars, runRadarNow, saveRadar, startRadarSchedulers, stopRadarSchedulers } from './radar.js';
-import { deleteMode, findMode, getSettings, listModes, saveMode, saveSettings, setSessionKind } from './store.js';
+import { deleteMode, findMode, getSessionIndex, getSettings, listModes, saveMode, saveSettings, setSessionKind, upsertSession } from './store.js';
 import {
   appendFocusRecord,
   deleteEngine,
@@ -146,6 +154,13 @@ const remoteBridge = new RemoteBridge({
   acp: acpManager,
   scan: () => sessionScanner.scan(),
   staticDir: path.join(app.getAppPath(), 'dist', 'renderer', 'remote'),
+  // @ mention resolver(与 IPC.prompt 共用同一实现)
+  resolveMentions: (currentSid, mentions) =>
+    resolveMentionTokens(currentSid, mentions, {
+      digest: (sid) => sessionDigest(sid),
+      recentMessages: (sid) => acpManager.getRecentMessages(sid),
+      isBusy: (sid) => acpManager.isBusy(sid),
+    }),
   // Super Agent 端点(镜像 super-agent.ts 现有函数;均为惰性调用,模块级安全)
   sa: {
     getSession: () => getOrCreateSuperSession(),
@@ -303,10 +318,30 @@ function registerIpc(): void {
     setSessionKind(p.sessionId, p.kind);
     return acpManager.listSessions();
   });
-  ipcMain.handle(IPC.prompt, async (_e, sessionId: string, text: string, modeId: string | null, images: PromptImage[] | null) => {
+  ipcMain.handle(IPC.prompt, async (_e, sessionId: string, text: string, modeId: string | null, images: PromptImage[] | null, mentions?: MentionToken[] | null) => {
     const mode = findMode(modeId);
-    await acpManager.prompt(sessionId, text, mode?.prompt ?? null, images);
+    let modePrompt = mode?.prompt ?? null;
+    // @ Mention:先确保授权(幂等),再把上下文注入 modePrompt 槽位(标题逻辑不被污染)
+    if (mentions && mentions.length > 0) {
+      for (const t of mentions) acpManager.grantMention(sessionId, t);
+      const contextText = await resolveMentionTokens(sessionId, mentions, {
+        digest: (sid) => sessionDigest(sid),
+        recentMessages: (sid) => acpManager.getRecentMessages(sid),
+        isBusy: (sid) => acpManager.isBusy(sid),
+      });
+      modePrompt = modePrompt ? `${modePrompt}
+
+${contextText}` : contextText;
+    }
+    await acpManager.prompt(sessionId, text, modePrompt, images);
   });
+
+  // @ Mention 授权 chip(可删;revoke 即时生效)
+  ipcMain.handle(IPC.mentionGrant, (_e, currentSid: string, token: MentionToken, action: 'grant' | 'revoke') => {
+    if (action === 'revoke') acpManager.revokeMention(currentSid, token);
+    else acpManager.grantMention(currentSid, token);
+  });
+  ipcMain.handle(IPC.mentionGrants, (_e, currentSid: string) => acpManager.getMentionGrants(currentSid));
   ipcMain.handle(IPC.cancel, (_e, sessionId: string) => acpManager.cancel(sessionId));
   ipcMain.on(IPC.permissionResponse, (_e, payload: { requestId: string; approved: boolean; remember: boolean; sessionId: string; optionId?: string }) => {
     acpManager.respondPermission(payload.requestId, payload.approved, payload.remember, payload.sessionId ?? '', payload.optionId);
@@ -338,6 +373,7 @@ function registerIpc(): void {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) win.webContents.send(IPC.evTasksChanged);
     }
+    remoteBridge.notifyDataChanged('tasks-changed'); // 移动端 SSE 同步(design-mobile-today-sa)
   };
   ipcMain.handle(IPC.wbTasksList, () => listTasks());
   ipcMain.handle(IPC.wbTaskSave, (_e, task) => {
@@ -414,8 +450,16 @@ function registerIpc(): void {
   ipcMain.handle(IPC.setThinking, (_e, on: boolean) => acpManager.setThinking(on));
   ipcMain.handle(IPC.ttsVoices, () => listTtsVoices());
   ipcMain.on(IPC.ttsSetVoice, (_e, p: { en: string; zh: string; rate: string }) => setTtsVoice(p.en, p.zh, p.rate));
-  ipcMain.on(IPC.ttsSetProvider, (_e, p: { provider: 'piper' | 'say' }) => setTtsProvider(p.provider));
+  ipcMain.on(IPC.ttsSetProvider, (_e, p: { provider: 'piper' | 'say' | 'qwen' }) => setTtsProvider(p.provider));
   ipcMain.on(IPC.ttsSetPiperVoice, (_e, p: { en: string; zh: string }) => setTtsPiperVoice(p.en, p.zh));
+  ipcMain.on(IPC.ttsSetQwenVoice, (_e, p: { voice: string }) => setTtsQwenVoice(p.voice));
+  ipcMain.handle(IPC.ttsPrepare, async () => {
+    await prepareQwen((msg, pct) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(IPC.evTtsPrepare, { msg, pct });
+      }
+    });
+  });
   ipcMain.handle(IPC.ttsPreview, (_e, p: { voice: string; cjk: boolean }) =>
     previewVoice(p.voice, p.cjk ? '你好，我是你的桌面助手。' : 'Hello, I am your desktop agent.'),
   );
@@ -437,6 +481,40 @@ function registerIpc(): void {
   ipcMain.on(IPC.toggleHome, () => toggleWorkbench()); // toggleHome 通道保留，指向 Shell
   ipcMain.handle(IPC.ttsSpeak, (_e, text: string, lang?: 'zh' | 'en') => speak(text, lang));
   ipcMain.on(IPC.ttsStop, () => stopSpeaking());
+  // speech hub 流式播报(voice.ts 用;fanout 仅在有手机客户端时开启,不浪费合成)
+  // 非 qwen provider 走兼容层:攒句,end 时一次性 speak(piper/say 无流式管线)
+  const shimTurns = new Map<string, string[]>();
+  let shimSeq = 0;
+  ipcMain.handle(IPC.speechBegin, () => {
+    if ((getSettings().ttsProvider ?? 'piper') !== 'qwen') {
+      const turn = `shim${++shimSeq}`;
+      shimTurns.set(turn, []);
+      return Promise.resolve(turn);
+    }
+    return speechBegin(getSettings().ttsQwenVoice ?? 'serena', false); // fanout 已被 /api/tts-stream 取代
+  });
+  ipcMain.on(IPC.speechAppend, (_e, p: { turn: string; seq: number; sentence: string }) => {
+    const clean = toSpeechText(p.sentence); // 句级清洗:markdown/代码块/URL 不念出来
+    if (!clean) return;
+    if (shimTurns.has(p.turn)) {
+      shimTurns.get(p.turn)!.push(clean);
+      return;
+    }
+    speechAppend(p.turn, p.seq, clean, false);
+  });
+  ipcMain.on(IPC.speechEnd, (_e, p: { turn: string }) => {
+    const shim = shimTurns.get(p.turn);
+    if (shim) {
+      shimTurns.delete(p.turn);
+      void speak(shim.join('')).catch(() => undefined);
+      return;
+    }
+    speechEnd(p.turn);
+  });
+  ipcMain.on(IPC.speechCancel, () => {
+    shimTurns.clear();
+    speechCancel();
+  });
   ipcMain.handle(IPC.wbEvolveLog, () => readEvolveLog(50));
   ipcMain.on(IPC.focusStatus, (_e, status) => pushFocusStatus(status));
   ipcMain.on(IPC.pillMove, (_e, pos: { x: number; y: number }) => movePillTo(pos.x, pos.y));
@@ -454,6 +532,21 @@ function registerIpc(): void {
   ipcMain.handle(IPC.chScan, () => sessionScanner.scan());
   ipcMain.handle(IPC.chOpenSession, (_e, sessionId: string) => acpManager.openSession(sessionId));
   ipcMain.handle(IPC.chSetPin, (_e, sessionId: string, pinned: boolean) => setChannelPinned(sessionId, pinned));
+  // 会话改名:upsert 保留 kind/cwd,广播 ch:changed 让 channel 树重扫
+  ipcMain.handle(IPC.chRenameSession, (_e, sessionId: string, title: string) => {
+    const prev = getSessionIndex().find((x) => x.sessionId === sessionId);
+    upsertSession({
+      sessionId,
+      title: title.trim(),
+      cwd: prev?.cwd ?? '',
+      createdAt: prev?.createdAt ?? Date.now(),
+      updatedAt: Date.now(),
+      kind: prev?.kind,
+      titleCustom: true,
+    });
+    const wc = getWorkbenchWindow()?.webContents;
+    if (wc && !wc.isDestroyed()) wc.send(IPC.evChChanged);
+  });
   ipcMain.handle(IPC.chSetProject, (_e, sessionId: string, projectId: string | null) =>
     setChannelProject(sessionId, projectId),
   );
@@ -648,8 +741,28 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
+  // 已有实例运行时再次点开:激活已有窗口而不是静默退出(用户视角「点了没反应」的兜底)
+  app.on('second-instance', () => {
+    const win = getWorkbenchWindow();
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    app.dock?.show();
+  });
   app.whenReady().then(async () => {
-    app.dock?.hide(); // menu-bar-style accessory app: no dock icon
+    // 2026-12-06:从 accessory 改为常规 app——Dock 显示实体图标(蓝球),方便窗口管理;
+    // 开发模式用 assets/icon.png,打包后由 .app bundle 的 icon.icns 自动接管
+    app.setName('Kiki Personal Agent');
+    if (app.dock) {
+      try {
+        // createFromPath 读不了 asar 内文件(会返回空图,Dock 图标隐形);
+        // 必须 readFileSync(asar 感知)+ createFromBuffer
+        const buf = fs.readFileSync(path.join(app.getAppPath(), 'assets', 'icon.png'));
+        app.dock.setIcon(nativeImage.createFromBuffer(buf));
+      } catch { /* 打包后由 bundle icon.icns 兜底 */ }
+    }
     registerIpc();
     createBallWindow();
     createChatWindow();
@@ -657,6 +770,11 @@ if (!gotLock) {
     shellWin.once('ready-to-show', () => shellWin.show()); // Shell 为启动入口（V4-A）
     startStatsLoop();
     createTray();
+    if (getSettings().ttsProvider === 'qwen') qwenWarm(getSettings().ttsQwenVoice); // 预热常驻 TTS 进程(按音色选模型,避免首句热切换)
+    onSpeechFollow((path, turn, seq) => {
+      // 桌面播报扇出 → 手机跟随;「手机播报」开关关闭时不推
+      if (getSettings().ttsEnabledRemote !== false) remoteBridge.broadcastSpeechFollow(path.replace(/^.*\//, ''), turn, seq);
+    });
     getDb(); // 打开 jarvis.db
     migrateFromJson(); // 一次性从 JSON 迁移（幂等）
     // channel: 一次性 100 天历史整理(显式打标,幂等;之后归档不再按时间计算)
@@ -665,7 +783,8 @@ if (!gotLock) {
       if (wc && !wc.isDestroyed()) wc.send(IPC.evChChanged);
     }
     sessionScanner.start(); // channel: fs.watch ~/.kimi-code/sessions(debounce 2s → ch:changed)
-    void remoteBridge.start(); // 移动远程控制:LAN HTTP+SSE(默认开,未配对 401)
+    void remoteBridge.start();
+    acpManager.trashStaleUtilitySessions(); // 存量清理:历史雷达结构化 session(标题前缀「你是情报结构化助手」) // 移动远程控制:LAN HTTP+SSE(默认开,未配对 401)
     startBackupSchedule();
     getDb(); // 打开 jarvis.db
     migrateFromJson(); // 一次性从 JSON 迁移（幂等）
@@ -696,6 +815,11 @@ if (!gotLock) {
         if (wc && !wc.isDestroyed()) wc.send(IPC.evPresentArtifact, p.payload);
       },
       repoRoot: () => app.getAppPath(),
+      digestGate: {
+        resolveSk: (sk) => acpManager.resolveSk(sk),
+        isDigestAllowed: (callerSid, targetSid) => acpManager.isDigestAllowed(callerSid, targetSid),
+      },
+      notifyTasksChanged: () => remoteBridge.notifyDataChanged('tasks-changed'),
       rebuildWorkbench: async () => {
         await execFileAsync(
           path.join(app.getAppPath(), 'node_modules', '.bin', 'esbuild'),
@@ -723,7 +847,7 @@ if (!gotLock) {
 
     // info radar: scheduled fetch + AI structuring, pushes evRadarItems to the workbench
     startRadarSchedulers({
-      askOnce: (text) => acpManager.askOnce(text),
+      askOnce: (text, scopeKey, scopeLabel) => acpManager.askOnce(text, undefined, undefined, scopeKey, scopeLabel),
       push: (radarId, newCount) => {
         getWorkbenchWindow()?.webContents.send(IPC.evRadarItems, { radarId, newCount });
         recordSignal('radar', `雷达 ${radarId} 抓到 ${newCount} 条新内容`);

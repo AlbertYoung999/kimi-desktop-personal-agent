@@ -6,7 +6,39 @@ All notable changes to Kimi Desktop Personal Agent will be documented in this fi
 
 各版本详细开发记录见 `changelogs/changelog-v{版本}-{版本开始日期}.md`(每个子版本一份,推 GitHub 时更新)。
 
-## [0.9.0] - 2026-11-22(开发中)
+## [0.10.0] - 2026-12-04(开发中)
+
+版本主题:**本地神经 TTS 升级(Qwen3-TTS)**——语音播报从 piper 升级到 Qwen3-TTS 1.7B(MLX 本地加速,RTF 0.63、首音 0.25s),中英文同一音色,设置页 9 音色可选,数据不出本机。详细记录见 `changelogs/changelog-v0.10.0-20261204.md`。
+
+## [0.10.0] - 2026-12-06
+
+版本主题:**本地 Jarvis 版本语音播报(基于 Qwen3-TTS)+ 移动端大迭代 + 应用实体化**。详细记录见 `changelogs/changelog-v0.10.0-20261204.md`。
+
+### 本地 Jarvis 版本语音播报(基于 Qwen3-TTS)
+
+- 语音播报从 piper 升级为 Qwen3-TTS 1.7B(MLX 本地加速):首音 ~0.3s、中英文同一音色、9 预置音色 + Jarvis 克隆音色
+- 句级流式管线:统一切句器,边生成边播、句间无缝、打断 ~0.3s;悬浮窗/Zen/手机三端同一套服务,合成一次两端同播
+- 手机播报:逐句合成 + 双缓冲预取,分端独立开关
+
+### 移动端
+
+- **Today 上线**(第 5 个 tab):radar 信息流 X 式平铺(题图懒加载/右滑已读/未读分割线);**AI Usecase 瀑布流**(4328 条案例:筛选/搜索/排序/点卡跳 app/收藏);设置抽屉(刷新数据 + 栏目拖拽排序)
+- **SA 任务段重做**(Things 范式):今天/明天/本周/全部四视图、自然语言速记(AI 拆解日期/优先级/项目)、右滑完成、长按拖拽排序、「交给 SA」闭环(SA 交付自动回勾)
+- **会话抽屉 Kimi 化**:Pin/Project/Recent/Archive 四档 + 搜索 + 新建;右滑归档/改名;已归档可恢复
+- **@ Mention**:输入框 @ 任意 session,注入最近 5 条摘要(磁盘深档兜底)+ 项目目录读写授权,agent 可按需查更多
+- **应用内读原文**:详情抽屉服务端代理破解 XFO(HN/arXiv 端内可读)
+
+### 桌面
+
+- **应用实体化**:正式 .app「Kiki Personal Agent」(重绘蓝球图标,Dock/托盘/Cmd-Tab 正常),`npm run dist` 一条命令出包,数据目录与开发态共用
+- 会话改名(双端),自定义名不被自动标题覆盖;置顶区菜单补齐
+- radar:频率统一 3 小时、每个雷达常驻 📡 session、清理 88 个历史会话尸体
+
+### 稳定性
+
+- fs 沙箱重启后失明修复、系统代理下抓取修复(net.fetch)、小球「全部已读」复活修复、菜单灰底系统性修复、混合内容根治
+
+## [0.9.0] - 2026-11-22
 
 版本主题:**Super Agent(分身 GM)**——常驻分身 session 管理 worker agent 团队:特权工具(查进展/建 worker/跨会话对话/任务看板/回执信箱)、任务卡协议(可机检验收 evidence gate)、事件化回传链、SUPER tab(直聊+看板+回执)。详细记录见 `changelogs/changelog-v0.9.0-20261122.md`。
 

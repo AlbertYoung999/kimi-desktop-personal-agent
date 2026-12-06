@@ -162,6 +162,7 @@ export interface ChApi {
   pickFolder(): Promise<{ name: string; path: string } | null>;
   /** 历史归档:移入/恢复(channel_meta 显式标记,主→渲染 onChChanged 刷新) */
   archiveSession(sid: string, archived: boolean): Promise<void>;
+  renameSession(sid: string, title: string): Promise<void>;
   /** 在系统文件管理器中打开目录(shell.openPath,返回值同 Electron:空串=成功) */
   openPath(path: string): Promise<string>;
   /** per-session 权限模式:null=清除覆盖回退全局;立即生效(session 不在内存则落库待重放) */
@@ -292,6 +293,13 @@ export interface SaApi {
   writeFile(name: string, content: string): Promise<{ ok: boolean }>;
 }
 
+/** @ mention 体系(design/design-at-mention.md);与 shared/types.ts 同构(渲染层镜像) */
+export interface MentionToken {
+  sid: string;
+  title: string;
+  cwd: string;
+}
+
 /** window.kimi — exposed by preload. */
 export interface KimiApi {
   getSettings(): Promise<AppSettings>;
@@ -301,7 +309,13 @@ export interface KimiApi {
   listSessions(): Promise<SessionMeta[]>;
   newSession(cwd?: string): Promise<SessionMeta>;
   loadSession(sessionId: string): Promise<LoadSessionResult>;
-  prompt(sessionId: string, text: string, modeId: string | null, images: PromptImage[] | null): Promise<void>;
+  prompt(
+    sessionId: string,
+    text: string,
+    modeId: string | null,
+    images: PromptImage[] | null,
+    mentions?: MentionToken[] | null,
+  ): Promise<void>;
   cancel(sessionId: string): Promise<void>;
   respondPermission(requestId: string, approved: boolean, remember: boolean, sessionId: string, optionId?: string): void;
 
@@ -353,16 +367,26 @@ export interface KimiApi {
     piperVoices: { id: string; label: string; cjk: boolean }[];
     piperEn: string;
     piperZh: string;
+    qwenVoices: { id: string; label: string }[];
+    qwenVoice: string;
+    qwenReady: boolean;
   }>;
   ttsSetVoice(en: string, zh: string, rate: string): void;
-  ttsSetProvider(provider: 'piper' | 'say'): void;
+  ttsSetProvider(provider: 'piper' | 'say' | 'qwen'): void;
   ttsSetPiperVoice(en: string, zh: string): void;
+  ttsSetQwenVoice(voice: string): void;
+  ttsPrepare(): Promise<void>;
+  onTtsPrepare(cb: (p: { msg: string; pct?: number }) => void): void;
   ttsPreview(voice: string, cjk: boolean): Promise<void>;
   desktopSources(): Promise<{ id: string; name: string; thumbnail: string }[]>;
   onReactionCard(cb: (card: ReactionCard) => void): void;
   toggleHome(): void;
   ttsSpeak(text: string, lang?: 'zh' | 'en'): Promise<void>;
   ttsStop(): void;
+  speechBegin(): Promise<string>;
+  speechAppend(turn: string, seq: number, sentence: string): void;
+  speechEnd(turn: string): void;
+  speechCancel(): void;
   onSysStats(cb: (stats: SysStats) => void): void;
   onWbAction(cb: (call: WbActionCall) => void): void;
   wbRegisterWidgets(defs: { id: string; name: string; description: string }[]): void;
@@ -385,6 +409,12 @@ export interface KimiApi {
   wbEvolveLog(): Promise<{ at: number; tool: string; params: Record<string, unknown>; result: string }[]>;
   wb: WbApi;
   ch: ChApi;
+  /** @ mention:fs 授权注册/撤销(主进程 grant store 唯一闸门) */
+  mention: {
+    grant(currentSid: string, token: MentionToken, action: 'grant' | 'revoke'): Promise<void>;
+    /** 已授权 sid 列表(digestSids,渲染层画 chip 标识用) */
+    grants(currentSid: string): Promise<string[]>;
+  };
   /** sessions 目录变化(debounce 2s),收到后重新 ch.scan() */
   onChChanged(cb: () => void): void;
   /** group 消息流:成员回复、轮次、压缩、错误(P3a) */

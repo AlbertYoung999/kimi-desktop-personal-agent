@@ -158,6 +158,16 @@ textarea.wf-radar-input { font-family: var(--mono); font-size: 10.5px; line-heig
 }
 .wf-radar-card:hover { border-color: var(--border-strong); box-shadow: 0 0 12px rgba(0,240,255,0.1); }
 .wf-radar-card.read { opacity: 0.55; }
+.wf-radar-card.with-img { display: flex; gap: 10px; align-items: flex-start; }
+.wf-radar-thumb {
+  width: 96px; height: 72px; object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--hairline); flex-shrink: 0; background: rgba(0,0,0,0.3);
+}
+.wf-radar-cardbody { flex: 1; min-width: 0; }
+.wf-radar-threadimg {
+  width: 100%; max-height: 220px; object-fit: cover; border-radius: 8px;
+  border: 1px solid var(--hairline); margin: 8px 0; display: block;
+}
 .wf-radar-meta { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; color: var(--muted); }
 .wf-radar-src { color: var(--neon); }
 .wf-radar-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--neon); box-shadow: 0 0 6px var(--neon); flex-shrink: 0; }
@@ -650,8 +660,10 @@ registerWidget({
 
     function itemCard(radar: Radar, item: NewsItem): HTMLElement {
       const card = document.createElement('div');
-      card.className = 'wf-radar-card' + (item.read ? ' read' : '');
+      card.className = 'wf-radar-card' + (item.read ? ' read' : '') + (item.image ? ' with-img' : '');
       card.innerHTML = `
+        ${item.image ? `<img class="wf-radar-thumb" src="${esc(item.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}
+        <div class="wf-radar-cardbody">
         <div class="wf-radar-meta">
           ${item.read ? '' : '<span class="wf-radar-dot"></span>'}
           <span class="wf-radar-src">${esc(item.source)}</span>
@@ -661,7 +673,8 @@ registerWidget({
         <div class="wf-radar-title">${esc(item.title)}</div>
         <div class="wf-radar-summary">${esc(item.summary)}</div>
         ${item.tags.length ? `<div class="wf-radar-tags">${item.tags.map((t) => `<span class="wf-radar-tag">#${esc(t)}</span>`).join('')}</div>` : ''}
-        <div class="wf-radar-actions"></div>`;
+        <div class="wf-radar-actions"></div>
+        </div>`;
       card.addEventListener('click', () => {
         threadItemId = item.id;
         if (!item.read) item.read = true;
@@ -696,6 +709,15 @@ registerWidget({
         toggleRead(radar, item, !item.read);
       });
       actions.appendChild(readBtn);
+
+      const openBtn = document.createElement('button');
+      openBtn.className = 'wf-radar-act';
+      openBtn.textContent = '🔗 打开';
+      openBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.kimi.openExternal(item.url);
+      });
+      actions.appendChild(openBtn);
 
       return card;
     }
@@ -742,6 +764,7 @@ registerWidget({
           <span>${esc(fullTime(item.publishedAt))}</span>
         </div>
         <div class="wf-radar-threadtitle">${esc(item.title)}</div>
+        ${item.image ? `<img class="wf-radar-threadimg" src="${esc(item.image)}" alt="" referrerpolicy="no-referrer">` : ''}
         <div class="wf-radar-threadsummary">${esc(item.summary)}</div>
         ${item.tags.length ? `<div class="wf-radar-tags">${item.tags.map((t) => `<span class="wf-radar-tag">#${esc(t)}</span>`).join('')}</div>` : ''}`;
       const link = document.createElement('div');

@@ -63,6 +63,13 @@ export interface McpHandlers {
   repoRoot(): string;
   /** rebuild the workbench bundle and hot-reload the window; throws on build failure */
   rebuildWorkbench(): Promise<void>;
+  /** @ mention 授权门控(session_digest 非 SA 调用方;sk token → caller sid) */
+  digestGate: {
+    resolveSk(sk: string): string | null;
+    isDigestAllowed(callerSid: string, targetSid: string): boolean;
+  };
+  /** todo_done 回勾后广播 tasks-changed(RemoteBridge SSE;可选注入) */
+  notifyTasksChanged?: () => void;
 }
 
 let serverUrl: string | null = null;
@@ -97,7 +104,7 @@ function fuzzy<T>(items: T[], query: string, pick: (item: T) => string): T | und
  * 特权工具仅授权时才注册(列表与调用双门控:无状态传输每次请求重建 server,
  * 未授权方 tools/list 不可见、直接 call 按未知工具拒绝)。
  */
-function buildServer(handlers: McpHandlers, saAuthorized = false): McpServer {
+function buildServer(handlers: McpHandlers, saAuthorized = false, callerSid: string | null = null): McpServer {
   const server = new McpServer({ name: 'kimi-float-workbench', version: '0.2.0' });
   const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
   // 工具开关：禁用的工具不注册（design: Agents 页可配置）
@@ -667,18 +674,23 @@ function buildServer(handlers: McpHandlers, saAuthorized = false): McpServer {
     },
   );
 
+  // session_digest 对所有调用方注册;非 SA 走 @ mention grant 门控(design/design-at-mention.md §3)
+  server.registerTool(
+    'session_digest',
+    {
+      description:
+        '查看任意 session 的进展摘要(title/cwd/busy/lastMessage/currentProcessMd)。何时用:巡逻检查、验收前看进展、回答老板「X 进展如何」之前;被 @ 的 session 想查自己的引用源最新进展时也可查(已授权)。何时别用:要全量清单用 session_list。示例:session_digest({sid: "session_abc…"})',
+      inputSchema: { sid: z.string().describe('目标 session id') },
+    },
+    async ({ sid }) => {
+      if (saAuthorized) return ok(await sessionDigest(sid)); // SA 特权版
+      if (callerSid && handlers.digestGate.isDigestAllowed(callerSid, sid)) return ok(await sessionDigest(sid)); // @ 授权版
+      return ok(`✗ 该 session 未被 @ 授权,无法查询。请用户在对话里 @ 该 session 后再试(授权即时生效)。`);
+    },
+  );
+
   // ---------- Super Agent 特权工具(design/design-super-agent.md §3) ----------
   if (saAuthorized) {
-    server.registerTool(
-      'session_digest',
-      {
-        description:
-          '查看任意 session 的进展摘要(title/cwd/busy/lastMessage/currentProcessMd)。何时用:巡逻检查、验收前看进展、回答老板「X 进展如何」之前。何时别用:要全量清单用 session_list。示例:session_digest({sid: "session_abc…"})',
-        inputSchema: { sid: z.string().describe('目标 session id') },
-      },
-      async ({ sid }) => ok(await sessionDigest(sid)),
-    );
-
     server.registerTool(
       'session_create',
       {
@@ -827,6 +839,43 @@ function buildServer(handlers: McpHandlers, saAuthorized = false): McpServer {
     );
 
     server.registerTool(
+      'todo_list',
+      {
+        description:
+          '查看老板的个人任务清单(task-flow,含项目/标题/状态/优先级/截止日)。何时用:巡逻时看老板的个人 todo,主动建议认领哪条可以交给 worker;回答「我今天有什么安排」。何时别用:不要替老板勾选完成(那是他的决定);只看不动。示例:todo_list({})',
+        inputSchema: {},
+      },
+      async () => {
+        const projects = new Map(listProjects().map((p) => [p.id, p.name] as const));
+        const rows = listTasksSnapshot().map((t) => ({
+          id: t.id,
+          project: t.projectId ? (projects.get(t.projectId) ?? t.projectId) : '',
+          title: t.title,
+          status: t.status,
+          priority: t.priority,
+          dueDate: t.dueDate ?? null,
+        }));
+        return ok(JSON.stringify(rows, null, 1).slice(0, 4000));
+      },
+    );
+
+    server.registerTool(
+      'todo_done',
+      {
+        description:
+          '完成老板指派的待办后必须调用,回勾老板的 todo 列表。何时用:交付【老板指派·todo】类任务后(参数 id = 指派消息里的 todo_id)。何时别用:todo 不属于你完成的——别替老板勾选;调用失败就在回复里说明,别默默完事。',
+        inputSchema: { id: z.string().describe('指派消息里的 todo_id') },
+      },
+      async ({ id }) => {
+        const t = listTasksSnapshot().find((x) => x.id === id);
+        if (!t) return ok(`✗ 找不到 todo ${id}。请核对指派消息里的 todo_id。`);
+        saveTask({ ...t, status: 'done', completedAt: new Date().toISOString() });
+        handlers.notifyTasksChanged?.(); // SSE tasks-changed → 移动端自动重拉
+        return ok(`✓ 已回勾:「${t.title}」标记为完成`);
+      },
+    );
+
+    server.registerTool(
       'sa_inbox',
       {
         description: '读 worker 回执信箱(inbox/,最近 20 条:文件名+时间+预览)。何时用:被唤醒验收时、巡逻时查新回执。示例:sa_inbox({})',
@@ -844,11 +893,15 @@ export async function startWorkbenchMcp(handlers: McpHandlers): Promise<string> 
   const httpServer = http.createServer((req, res) => {
     void (async () => {
       // stateless: fresh server + transport per request
-      // SA 特权工具调用方识别:MCP URL 上的 ?sa_key= 存在即授权(pending 窗口也放行)
-      const saKey = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sa_key');
+      // SA 特权工具调用方识别:MCP URL 上的 ?sa_key= 存在即授权(pending 窗口也放行);
+      // 普通 session 经 ?sk=<token> 识别调用方(@ mention 授权版 session_digest 用)
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      const saKey = url.searchParams.get('sa_key');
       const saAuthorized = isAuthorizedSaKey(saKey);
+      const sk = url.searchParams.get('sk');
+      const callerSid = sk ? handlers.digestGate.resolveSk(sk) : null;
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      const server = buildServer(handlers, saAuthorized);
+      const server = buildServer(handlers, saAuthorized, callerSid);
       res.on('close', () => {
         void transport.close();
         void server.close();

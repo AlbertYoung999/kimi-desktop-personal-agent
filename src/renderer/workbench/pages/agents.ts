@@ -661,23 +661,35 @@ export function initAgentsPage(): void {
   type TtsInfo = Awaited<ReturnType<typeof window.kimi.ttsVoices>>;
   let tts: TtsInfo | null = null;
 
+  // TTS 准备进度订阅(单例监听,回调可换)
+  let ttsPrepareCb: ((p: { msg: string; pct?: number }) => void) | null = null;
+  let ttsPrepareListening = false;
+  const subscribeTtsPrepare = (cb: (p: { msg: string; pct?: number }) => void): void => {
+    ttsPrepareCb = cb;
+    if (!ttsPrepareListening) {
+      ttsPrepareListening = true;
+      window.kimi.onTtsPrepare((p) => ttsPrepareCb?.(p));
+    }
+  };
+
   // 自动播报：总开关 + 分场景开关（undefined 视为开；总开关关闭时分场景开关置灰）
   const speakTitle = document.createElement('div');
   speakTitle.className = `${P}-hint`;
   speakTitle.style.margin = '0 0 2px';
   speakTitle.textContent = '自动播报';
   voicePanel.appendChild(speakTitle);
-  type SpeakKey = 'ttsEnabled' | 'ttsEnabledZen' | 'ttsEnabledChat';
+  type SpeakKey = 'ttsEnabled' | 'ttsEnabledZen' | 'ttsEnabledChat' | 'ttsEnabledRemote';
   const SPEAK_TOGGLES: { key: SpeakKey; label: string; desc: string }[] = [
     { key: 'ttsEnabled', label: '全部', desc: 'TTS 总开关，关闭后任何场景都不自动播报' },
-    { key: 'ttsEnabledZen', label: 'Zen 模式', desc: 'workbench 主会话回复播报' },
-    { key: 'ttsEnabledChat', label: '悬浮窗对话', desc: '悬浮窗普通会话回复播报' },
+    { key: 'ttsEnabledZen', label: 'Zen 模式', desc: 'workbench 主会话回复播报（电脑）' },
+    { key: 'ttsEnabledChat', label: '悬浮窗对话', desc: '悬浮窗普通会话回复播报（电脑）' },
+    { key: 'ttsEnabledRemote', label: '手机播报', desc: '移动端远程访问回复播报与桌面扇出跟随' },
   ];
   const speakInputs: Partial<Record<SpeakKey, HTMLInputElement>> = {};
   const speakRows: Partial<Record<SpeakKey, HTMLElement>> = {};
   const refreshSpeakDim = () => {
     const masterOn = speakInputs.ttsEnabled?.checked ?? true;
-    for (const key of ['ttsEnabledZen', 'ttsEnabledChat'] as const) {
+    for (const key of ['ttsEnabledZen', 'ttsEnabledChat', 'ttsEnabledRemote'] as const) {
       const input = speakInputs[key];
       if (!input) continue;
       input.disabled = !masterOn;
@@ -721,8 +733,9 @@ export function initAgentsPage(): void {
   providerLab.textContent = '引擎';
   const providerSeg = document.createElement('div');
   providerSeg.className = `${P}-seg`;
-  const PROVIDERS: { id: 'piper' | 'say'; label: string; title: string }[] = [
-    { id: 'piper', label: 'PIPER', title: '本地神经网络 TTS，音色更自然' },
+  const PROVIDERS: { id: 'qwen' | 'piper' | 'say'; label: string; title: string }[] = [
+    { id: 'qwen', label: 'QWEN3', title: '本地 Qwen3-TTS(MLX 加速),最自然,中英文同一音色,首次需下载约 2GB 模型' },
+    { id: 'piper', label: 'PIPER', title: '本地神经网络 TTS,音色一般但轻量' },
     { id: 'say', label: 'MACOS SAY', title: '系统自带 say 命令' },
   ];
   for (const p of PROVIDERS) {
@@ -801,6 +814,56 @@ export function initAgentsPage(): void {
       b.classList.toggle('on', b.dataset.provider === info.provider);
     });
     voiceBody.innerHTML = '';
+
+    if (info.provider === 'qwen') {
+      if (!info.qwenReady) {
+        // 未就绪:下载/安装引导(约 2GB),进度经 evTtsPrepare 推送
+        const hint = document.createElement('div');
+        hint.className = `${P}-hint`;
+        hint.textContent = 'Qwen3-TTS 首次使用需下载模型(约 2GB,本地运行,数据不出本机)。';
+        const btn = document.createElement('button');
+        btn.className = `${P}-btn`;
+        btn.textContent = '下载并启用';
+        btn.onclick = () => {
+          btn.disabled = true;
+          btn.textContent = '准备中…';
+          subscribeTtsPrepare((p) => {
+            btn.textContent = p.pct != null ? `${p.msg} ${p.pct}%` : p.msg;
+          });
+          void window.kimi
+            .ttsPrepare()
+            .then(() => window.kimi.ttsVoices())
+            .then((v) => {
+              tts = v;
+              renderVoiceBody();
+            })
+            .catch(() => {
+              btn.disabled = false;
+              btn.textContent = '重试下载';
+            });
+        };
+        voiceBody.append(hint, btn);
+        return;
+      }
+      voiceBody.appendChild(
+        selectRow(
+          '音色',
+          // qwen: 前缀让 previewVoice 走 Qwen 合成而非 say
+          info.qwenVoices.map((v) => ({ value: `qwen:${v.id}`, label: v.label })),
+          `qwen:${info.qwenVoice}`,
+          true,
+          (v) => {
+            info.qwenVoice = v.replace(/^qwen:/, '');
+            window.kimi.ttsSetQwenVoice(info.qwenVoice);
+          },
+        ),
+      );
+      const qwenHint = document.createElement('div');
+      qwenHint.className = `${P}-hint`;
+      qwenHint.textContent = 'Qwen3-TTS 本地运行(MLX 加速),中英文共用同一音色;9 个音色均支持中英混读。';
+      voiceBody.appendChild(qwenHint);
+      return;
+    }
 
     if (info.provider === 'piper') {
       const opts = (cjk: boolean) =>

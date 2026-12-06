@@ -10,6 +10,24 @@ export interface ChatBackendImage {
   mimeType: string;
 }
 
+/**
+ * @ mention 体系(design/design-at-mention.md)。
+ * 与 src/shared/types.ts 的 MentionToken 同构(主进程落地前本地声明,勿 import)。
+ * 契约面向两端(桌面/远程)冻结,改动需同步。
+ */
+export interface MentionToken {
+  sid: string;
+  title: string;
+  cwd: string;
+}
+
+/** mention picker 的分组数据:项目 → sessions(渲染层按 updatedAt 倒序展示) */
+export interface MentionGroup {
+  project: string;
+  path: string;
+  sessions: { sid: string; title: string; updatedAt: number; cwd: string }[];
+}
+
 export interface ChatBackend {
   loadSession(sid: string): Promise<{
     meta: any;
@@ -17,7 +35,18 @@ export interface ChatBackend {
     live?: boolean;
   }>;
   newSession(): Promise<any>;
-  prompt(sid: string, text: string, modeId: string | null, images: ChatBackendImage[] | null): Promise<void>;
+  /** 第 5 参 mentions:@ 选中的 session 列表(注入/授权由主进程处理,渲染层只传 token) */
+  prompt(
+    sid: string,
+    text: string,
+    modeId: string | null,
+    images: ChatBackendImage[] | null,
+    mentions?: MentionToken[] | null,
+  ): Promise<void>;
+  /** mention picker 数据源(项目分组树) */
+  mentionScan(): Promise<MentionGroup[]>;
+  /** fs 授权注册/撤销(chip 选定/删除时调用;同一 store,主进程统一闸门) */
+  mentionGrant(currentSid: string, m: MentionToken, action: 'grant' | 'revoke'): Promise<void>;
   cancel(sid: string): Promise<void>;
   respondPermission(requestId: string, approved: boolean, remember: boolean, sessionId: string, optionId?: string): void;
   listModes(): Promise<{ id: string; icon: string; name: string; prompt?: string }[]>;
@@ -54,9 +83,15 @@ export interface ChatHost {
   openExternal?(url: string): void;
   /** 桌面悬浮球状态(桌面专属);缺省 no-op */
   setBallState?(state: string): void;
-  /** TTS 播报(桌面);缺省跳过播报 */
+  /** TTS 播报(整段兜底;有 ttsStream 时不用);缺省跳过播报 */
   ttsSpeak?(text: string, lang?: 'zh' | 'en'): Promise<void>;
   ttsStop?(): void;
+  /** TTS 流式播报(句级,统一 SentenceStream 喂句);有则优先于 ttsSpeak */
+  ttsStream?: {
+    begin(): void;
+    sentence(text: string): void;
+    end(): void;
+  };
   /** TTS 门控设置;缺省跳过播报 */
   getSettings?(): Promise<{ ttsEnabled?: boolean; ttsEnabledChat?: boolean; mainSessionId?: string }>;
   /** 悬浮窗打开事件(桌面);缺省不订阅 */

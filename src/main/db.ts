@@ -51,6 +51,7 @@ function createSchema(d: Database.Database): void {
       summary TEXT DEFAULT '',
       source TEXT, url TEXT,
       published_at TEXT,
+      image TEXT,
       tags TEXT DEFAULT '[]',
       read INTEGER DEFAULT 0,
       favorite INTEGER DEFAULT 0,
@@ -141,6 +142,12 @@ function createSchema(d: Database.Database): void {
       status TEXT DEFAULT 'in_progress',
       created_at INTEGER
     );
+    -- 移动端 AI Usecase 收藏(外部案例服务的本地收藏状态;fav 时存完整 item 快照)
+    CREATE TABLE IF NOT EXISTS uc_favs (
+      id TEXT PRIMARY KEY,
+      item TEXT,
+      at INTEGER
+    );
   `);
   // 列级迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列
   const taskCols = (d.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]).map((c) => c.name);
@@ -159,6 +166,9 @@ function createSchema(d: Database.Database): void {
   if (!cmCols.includes('model')) d.exec('ALTER TABLE channel_meta ADD COLUMN model TEXT');
   // channel_meta 后加列:per-session 思考深度覆盖('low'|'high'|'max',NULL=跟随全局)
   if (!cmCols.includes('thinking')) d.exec('ALTER TABLE channel_meta ADD COLUMN thinking TEXT');
+  // radar_items 后加列:房源卡片缩略图
+  const riCols = (d.prepare('PRAGMA table_info(radar_items)').all() as { name: string }[]).map((c) => c.name);
+  if (!riCols.includes('image')) d.exec('ALTER TABLE radar_items ADD COLUMN image TEXT');
   // sa_tasks 后加列:验收卡(P2):打回轮次/更新时间/最近裁决
   const saCols = (d.prepare('PRAGMA table_info(sa_tasks)').all() as { name: string }[]).map((c) => c.name);
   if (!saCols.includes('rounds')) d.exec('ALTER TABLE sa_tasks ADD COLUMN rounds INTEGER DEFAULT 0');
@@ -210,8 +220,8 @@ export function migrateFromJson(): void {
     }
     // radars + items
     const insRadar = d.prepare('INSERT OR IGNORE INTO radars (id,name,icon,query,sources,frequency_minutes,enabled,last_run_at) VALUES (?,?,?,?,?,?,?,?)');
-    const insItem = d.prepare(`INSERT OR IGNORE INTO radar_items (id,radar_id,title,summary,source,url,published_at,tags,read,favorite,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    const insItem = d.prepare(`INSERT OR IGNORE INTO radar_items (id,radar_id,title,summary,source,url,published_at,image,tags,read,favorite,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
     const radarsDir = path.join(wbRoot(), 'radars');
     if (fs.existsSync(radarsDir)) {
       for (const f of fs.readdirSync(radarsDir)) {
@@ -221,7 +231,7 @@ export function migrateFromJson(): void {
         insRadar.run(r.id, r.name, r.icon, r.query, JSON.stringify(r.sources ?? []), r.frequencyMinutes, r.enabled ? 1 : 0, r.lastRunAt ?? null);
         for (const i of (r.items ?? []) as Record<string, unknown>[]) {
           insItem.run(i.id, r.id, i.title, i.summary ?? '', i.source ?? '', i.url ?? '', i.publishedAt ?? null,
-            JSON.stringify(i.tags ?? []), i.read ? 1 : 0, i.favorite ? 1 : 0, Date.parse(String(i.publishedAt)) || Date.now());
+            i.image ?? null, JSON.stringify(i.tags ?? []), i.read ? 1 : 0, i.favorite ? 1 : 0, Date.parse(String(i.publishedAt)) || Date.now());
         }
       }
     }
@@ -576,4 +586,27 @@ export function updateSaTask(taskId: string, patch: { status?: string; rounds?: 
 
 export function deleteSaTask(taskId: string): void {
   getDb().prepare('DELETE FROM sa_tasks WHERE task_id = ?').run(taskId);
+}
+
+// ---------- 移动端 AI Usecase 收藏 ----------
+
+export interface UcFavRow {
+  id: string;
+  item: string | null;
+  at: number;
+}
+
+export function listUcFavs(): UcFavRow[] {
+  return getDb().prepare('SELECT * FROM uc_favs ORDER BY at DESC').all() as UcFavRow[];
+}
+
+/** fav=true 时 upsert(id + item JSON + at=now);item 可为 null(只标状态不存快照) */
+export function setUcFav(id: string, item: unknown): UcFavRow {
+  const row: UcFavRow = { id, item: item === undefined || item === null ? null : JSON.stringify(item), at: Date.now() };
+  getDb().prepare('INSERT OR REPLACE INTO uc_favs (id,item,at) VALUES (?,?,?)').run(row.id, row.item, row.at);
+  return row;
+}
+
+export function deleteUcFav(id: string): void {
+  getDb().prepare('DELETE FROM uc_favs WHERE id = ?').run(id);
 }

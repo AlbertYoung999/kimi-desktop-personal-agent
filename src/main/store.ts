@@ -55,9 +55,19 @@ export function getSessionIndex(): SessionMeta[] {
   return readJson<SessionMeta[]>('sessions.json', []);
 }
 
+/** 已 trash 待扫尾的 session id 列表(trash-sessions.json;scanner 据此从项目树里立即隐藏) */
+export function getTrashedSessionIds(): string[] {
+  return readJson<string[]>('trash-sessions.json', []);
+}
+
 export function upsertSession(meta: SessionMeta): void {
   const prev = getSessionIndex().find((s) => s.sessionId === meta.sessionId);
   if (prev?.kind && !meta.kind) meta.kind = prev.kind; // preserve category across title updates
+  // 用户改过名的会话:prompt 自动标题(首句截取)不许覆盖自定义名
+  if (prev?.titleCustom && !meta.titleCustom) {
+    meta.title = prev.title;
+    meta.titleCustom = true;
+  }
   const list = getSessionIndex().filter((s) => s.sessionId !== meta.sessionId);
   list.unshift(meta);
   writeJson('sessions.json', list.slice(0, 200));
